@@ -114,7 +114,52 @@ fn create_install_stage(prefix: &Path) -> Result<PathBuf, String> {
     Err("Cannot allocate install stage".into())
 }
 
+fn select_checkout(path: &Path) -> Result<(), String> {
+    if !path.is_absolute() {
+        return Err("--choirboy-source requires an absolute path".into());
+    }
+    util::reject_symlink_components(path)?;
+    sky::choirboy::use_checkout(|name| {
+        // Only compiled-in paths are requested. The manifest never supplies paths.
+        util::read_operator_file(&path.join(name), 262144)
+            .ok()
+            .flatten()
+            .map(|(bytes, _)| bytes)
+    })
+    .map_err(String::from)
+}
+
+/// The source selection is stored in the operator-owned receipt, never in the
+/// job, model request, project configuration or caller's environment.
+pub fn load_memory(prefix: &Path) -> Result<(), String> {
+    let marker = util::read_json(&prefix.join("INSTALL.json"), 8192)?;
+    if util::get_str(&marker, "owner") != Some("sky-rs")
+        || util::get_str(&marker, "prefix") != prefix.to_str()
+    {
+        return Err("Not an owned standalone installation".into());
+    }
+    match (
+        marker.get("choirboy_source"),
+        marker
+            .get("choirboy")
+            .and_then(|v| util::get_str(v, "mode")),
+    ) {
+        (Some(JsonValue::String(path)), Some("local")) => select_checkout(Path::new(path)),
+        (None | Some(JsonValue::Null), Some("embedded") | None) => Ok(()),
+        _ => Err("Invalid Choirboy source selection".into()),
+    }
+}
+
+#[cfg(test)]
 pub fn install(prefix: &Path, expected: Option<&str>) -> Result<JsonValue, String> {
+    install_with_source(prefix, expected, None)
+}
+
+pub fn install_with_source(
+    prefix: &Path,
+    expected: Option<&str>,
+    source: Option<&str>,
+) -> Result<JsonValue, String> {
     if !prefix.is_absolute() || prefix.file_name().is_none() || prefix.symlink_metadata().is_ok() {
         return Err("Install requires a new absolute --prefix".into());
     }
@@ -139,6 +184,9 @@ pub fn install(prefix: &Path, expected: Option<&str>) -> Result<JsonValue, Strin
         return Err("Executable SHA-256 does not match the supplied digest".into());
     }
 
+    if let Some(path) = source {
+        select_checkout(Path::new(path))?;
+    }
     // Populate a private sibling first and publish the complete installation
     // with one rename. Any failure before that rename removes only this run's
     // randomly named stage, leaving the final prefix absent so install can be
@@ -155,6 +203,7 @@ pub fn install(prefix: &Path, expected: Option<&str>) -> Result<JsonValue, Strin
             ("prefix", s(prefix_text)),
             ("binary_sha256", s(digest)),
             ("choirboy", sky::choirboy::metadata()),
+            ("choirboy_source", util::opt_s(source)),
             (
                 "choirboy_license",
                 s(include_str!("../../../choirboy/CHOIRBOY-LICENSE.txt")),

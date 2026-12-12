@@ -107,6 +107,8 @@ fn resume_loop_allows_correction_after_denied_read() {
                 .and_then(JsonValue::as_str)
                 .unwrap();
             assert!(memory.contains(crate::choirboy::SHA256));
+            assert!(memory.contains(crate::choirboy::HISTORY_SHA256));
+            assert_eq!(memory.matches("\n## Canon\n").count(), 12);
             assert_eq!(memory.matches("<choirboy-context>").count(), 1);
             assert_eq!(
                 messages[1].get("content").and_then(JsonValue::as_str),

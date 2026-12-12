@@ -150,6 +150,15 @@ pub fn run(opts: &Opts) -> i32 {
         Ok(value) => value,
         Err(error) => return print_output(startup_outcome(error), 0, false, 2),
     };
+    // Every standalone run is under <private prefix>/runs/<job>. New
+    // workers refresh even if the parent MCP server has been running for days.
+    let prefix = run.parent().and_then(Path::parent);
+    if let Err(error) = prefix
+        .ok_or_else(|| "INVALID_RUN_ROOT".to_string())
+        .and_then(super::install::load_memory)
+    {
+        return print_output(startup_outcome(&error), 0, false, 2);
+    }
     let state = run.join("state");
     match sky::model_cli_runtime::run(&project, &contract, &policy, inputs, &state) {
         Ok(result) => {

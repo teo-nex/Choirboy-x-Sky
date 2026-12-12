@@ -263,7 +263,7 @@ fn command_spec(command: &str) -> Option<CommandSpec> {
         },
         "install" => CommandSpec {
             booleans: &[],
-            values: &["prefix", "sha256"],
+            values: &["prefix", "sha256", "choirboy-source"],
             positional_run: false,
         },
         "verify" => CommandSpec {
@@ -624,10 +624,12 @@ an installation readiness check and may consume substantial quota.
 "#
         }
         "install" => {
-            r#"usage: sky-rs install [-h] --prefix DIR [--sha256 HEX]
+            r#"usage: sky-rs install [-h] --prefix DIR [--sha256 HEX] [--choirboy-source DIR]
 
 Install the current executable into a new absolute private prefix. --sha256
-checks the running binary before installation.
+checks the running binary before installation. --choirboy-source selects an
+absolute path to a trusted local Choirboy checkout. Every new worker validates
+and sends its current memory to your model provider. Default: embedded only.
 "#
         }
         "verify" => {
@@ -817,12 +819,13 @@ fn dispatch(command: &str, opts: &Opts) -> Result<i32, String> {
         ));
     }
     if command == "install" {
-        print_json(&install::install(
+        print_json(&install::install_with_source(
             Path::new(
                 opts.one("prefix")
                     .ok_or("Supply --prefix /new/installation")?,
             ),
             opts.one("sha256"),
+            opts.one("choirboy-source"),
         )?);
         return Ok(0);
     }
@@ -844,7 +847,10 @@ fn dispatch(command: &str, opts: &Opts) -> Result<i32, String> {
     let base = dispatch_base_path(command, opts)?;
     match command {
         "verify" => {
-            print_json(&install::verify(&base)?);
+            let mut receipt = install::verify(&base)?;
+            install::load_memory(&base.canonicalize().map_err(|e| e.to_string())?)?;
+            util::set_field(&mut receipt, "choirboy", sky::choirboy::metadata());
+            print_json(&receipt);
             Ok(0)
         }
         "prepare-image" => image::prepare(&base, opts),

@@ -91,6 +91,8 @@ fn answer_turn(mut stream: TcpStream, turn: usize) {
         .and_then(JsonValue::as_str)
         .unwrap();
     assert!(memory.contains(sky::choirboy::SHA256));
+    assert!(memory.contains(sky::choirboy::HISTORY_SHA256));
+    assert_eq!(memory.matches("\n## Canon\n").count(), 12);
     assert_eq!(
         json::stringify(&request)
             .matches("<choirboy-context>")

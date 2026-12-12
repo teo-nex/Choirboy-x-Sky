@@ -15,6 +15,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from release_paths import harness_scripts
+from check_choirboy import verify_reload
 
 helpers = harness_scripts(Path(__file__).resolve().parents[2])
 work=Path(sys.argv[1]).resolve()
@@ -72,7 +73,12 @@ manifest=json.loads((prefix/'INSTALL.json').read_text(encoding='utf-8'))
 assert manifest['choirboy']==choirboy
 assert manifest['choirboy_license']==(root/'CHOIRBOY-LICENSE.txt').read_text(encoding='utf-8')
 assert choirboy['context_sha256']=='f66ffc87e54bac6dedc775b3e1cc4a9dbb343ea65057fe8b6b70a73db4327744'
+assert choirboy['projects'] == 12
+assert choirboy['history_sha256']=='5c76d7ffa27edb65a5d964cecb54ab35d9c526027526950dbe4b8f5f4c7f015a'
 report('clean-install',commit=commit,version=identity['version'],choirboy=choirboy)
+
+verify_reload(root, binary, command, choirboy)
+report('choirboy-local', updated=True, corrupt_rejected=True, stale_rejected=True)
 
 def verify_memory(request):
     messages = request['messages']
@@ -82,9 +88,13 @@ def verify_memory(request):
     assert json.dumps(messages).count('<choirboy-context>') == 1
     memory = messages[1]['content']
     marker, sep, body = memory.partition('<choirboy-context>\n')
-    assert sep and body.endswith('</choirboy-context>')
+    assert sep and body.endswith('\n')
+    fixed, sep, history = body.partition('</choirboy-context>\n')
+    assert sep and history.count('\n## Canon\n') == 12
+    assert hashlib.sha256(history[:-1].encode()).hexdigest() == choirboy['history_sha256']
+    assert f'history_sha256="{choirboy["history_sha256"]}"' in marker
     assert f'context_sha256="{choirboy["context_sha256"]}"' in marker
-    fixed = body.removesuffix('</choirboy-context>').encode('utf-8')
+    fixed = fixed.encode('utf-8')
     assert hashlib.sha256(fixed).hexdigest() == choirboy['context_sha256']
     encoded = json.dumps(messages[1], separators=(',', ':'), ensure_ascii=False).encode('utf-8')
     assert len(encoded) + 1 == choirboy['message_bytes']
