@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
+use sky::candidate_delivery::NEW_OUTPUT_MODE;
 pub use sky::candidate_delivery::{Receipt, load};
 use sky::json::JsonValue;
 use sky::native_fs::{FileSnapshot, Root};
@@ -434,13 +435,12 @@ pub fn apply(
                 continue;
             };
             if creates.contains(name) {
-                // Match the Python launcher: new files are published 0644, not
-                // the private 0600 mode used inside the candidate workspace.
+                // New standalone candidates already use the publication mode.
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
-                let published = root.create_recorded(name, &candidate.bytes, 0o644)?;
+                let published = root.create_recorded(name, &candidate.bytes, NEW_OUTPUT_MODE)?;
                 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
                 let published = PublishedFile {
-                    snapshot: root.create(name, &candidate.bytes, 0o644)?,
+                    snapshot: root.create(name, &candidate.bytes, NEW_OUTPUT_MODE)?,
                     metadata: SourceMetadata::default(),
                 };
                 written.push(Written::Created {
@@ -488,7 +488,7 @@ pub fn apply(
                 continue;
             };
             let expected_mode = if creates.contains(name) {
-                0o644
+                NEW_OUTPUT_MODE
             } else {
                 selection.files[name].mode & 0o777
             };

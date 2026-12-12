@@ -121,13 +121,18 @@ impl<'supervisor, 'roots> Tools<'supervisor, 'roots> {
         let deadline =
             Deadline::after_secs(seconds).ok_or_else(|| "deadline overflow".to_string())?;
 
-        let session = Session::open(
+        let mut session = Session::open(
             prepared.workspace(),
             prepared.sealed(),
             prepared.policy(),
             session_private,
         )?;
 
+        // The standalone worker checks a private workspace. Check new
+        // outputs with the same mode that the CLI will publish.
+        if cfg!(all(unix, feature = "standalone-client")) {
+            session.new_file_mode = crate::candidate_delivery::NEW_OUTPUT_MODE;
+        }
         Ok(Tools {
             prepared,
             session,
@@ -183,7 +188,22 @@ impl<'supervisor, 'roots> Tools<'supervisor, 'roots> {
         for rule in snapshot.project_rules {
             files.insert(rule.source, Some(rule.sha256));
         }
+        // Bind modes to the same content hashes as the verified revision.
+        // Keep the legacy files map readable by older Python clients.
+        let mut modes = Vec::new();
+        for (name, hash) in &files {
+            let Some(hash) = hash else { continue };
+            let file = self
+                .prepared
+                .workspace
+                .read(name, crate::candidate_delivery::MAX_FILE as usize)?
+                .filter(|file| file.sha256 == *hash)
+                .ok_or(INTEGRITY_ERROR)?;
+            modes.push((name.clone(), JsonValue::Number(file.mode.to_string())));
+        }
         Ok(JsonValue::Object(vec![
+            ("receipt_version".into(), JsonValue::Number("2".into())),
+            ("modes".into(), JsonValue::Object(modes)),
             ("revision".into(), JsonValue::String(revision)),
             (
                 "files".into(),

@@ -536,6 +536,18 @@ fn handle_tool_call(
             }
             let (ident, task, _) = submission_from_arguments(name, args)?;
             submit_job(shared, &mut guard, &ident, &task)?;
+            // A standalone submit acknowledgement must survive immediate EOF.
+            // wait_while releases the state lock during startup. The worker
+            // notifies on ownership transfer and on every terminal failure.
+            if matches!(guard.launcher, Launcher::Standalone(_)) {
+                guard = shared
+                    .1
+                    .wait_while(guard, |state| {
+                        let job = &state.jobs[&ident];
+                        !job.worker_owned && job.final_receipt.is_none()
+                    })
+                    .unwrap();
+            }
             Ok(job_status_json(&guard.jobs[&ident], &install))
         }
         "sky_status" => {

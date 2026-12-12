@@ -355,6 +355,27 @@ fn backend_failure_is_read_from_the_last_tool_results() {
 }
 
 #[test]
+fn inconsistent_cache_is_not_an_exact_counter() {
+    let response = util::parse_json(r#"{"turns":[{"usage":{"prompt_tokens":40,"completion_tokens":12,"cached_input_tokens":75}},{"usage":{"prompt_tokens":40,"completion_tokens":12,"prompt_tokens_details":{"cached_tokens":40}}}]}"#).unwrap();
+    let usage = worker_usage(&response, 2);
+    assert_eq!(usage.get("cached_input_tokens"), Some(&JsonValue::Null));
+    assert_eq!(usage.get("input_tokens").unwrap().as_u64(), Some(80));
+    assert_eq!(
+        usage.get("inconsistent_cache_attempts").unwrap().as_u64(),
+        Some(1)
+    );
+    assert_eq!(
+        usage
+            .get("known_tokens")
+            .unwrap()
+            .get("cached_input_tokens")
+            .unwrap()
+            .as_u64(),
+        Some(40)
+    );
+}
+
+#[test]
 fn worker_usage_keeps_cache_alias_and_mixed_provenance() {
     let response = util::parse_json(r#"{"turns":[{"usage":{"prompt_tokens":100,"completion_tokens":20,"prompt_cache_hit_tokens":42,"prompt_cache_miss_tokens":58}},{"usage":{"prompt_tokens":100,"completion_tokens":20,"estimated":true,"prompt_tokens_details":{"cached_tokens":42}}}]}"#).unwrap();
     let usage = worker_usage(&response, 2);

@@ -356,6 +356,19 @@ fn registered_worker_verifies_a_candidate_and_rejects_changed_pins() {
             Some(true)
         );
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let file = candidate.join("answer.md");
+        let before = fs::metadata(&file).unwrap().permissions();
+        fs::set_permissions(&file, fs::Permissions::from_mode(before.mode() ^ 0o100)).unwrap();
+        let changed = parsed_receipt(fixed_call(entry, "sky_result", r#"{"request_id":"first"}"#));
+        assert_eq!(
+            changed.get("state").and_then(JsonValue::as_str),
+            Some("FAILED")
+        );
+        fs::set_permissions(&file, before).unwrap();
+    }
     fs::write(candidate.join("answer.md"), "changed after verification").unwrap();
     let failed = parsed_receipt(fixed_call(entry, "sky_run", same_task));
     assert_eq!(

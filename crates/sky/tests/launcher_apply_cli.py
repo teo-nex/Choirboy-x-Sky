@@ -16,6 +16,9 @@ class Model(BaseHTTPRequestHandler):
 
     def next_call(self, request, tools, turn):
         if turn == 0:
+            if self.server.block_result:
+                run = max((self.server.base / "runs").glob("run-*"), key=lambda p: p.stat().st_mtime_ns)
+                (run / "RESULT.json").mkdir()
             name = "code_write" if "code_write" in tools else "write"
             args = {"path": "answer.md", "content": "OK\n"}
         elif turn == 1:
@@ -71,7 +74,9 @@ def exercise(binary, root, model):
     command = [binary, "run", "--engine", engine, "--base", base, "--project", project,
                "--task-file", "TASK.md", "--create", "answer.md", "--check", check]
     env = dict(os.environ, SKY_API_KEY="offline-fixture-token")
-    for scenario in ("preview", "stale_preview", "stale_apply", "apply"):
+    model.base = base
+    for scenario in ("preview", "stale_preview", "stale_apply", "blocked_apply", "apply"):
+        model.block_result = scenario == "blocked_apply"
         model.task.write_text("Create answer.md containing OK.\n")
         model.turn = 0
         model.edit_during_run = scenario.startswith("stale")
@@ -85,7 +90,18 @@ def exercise(binary, root, model):
         if scenario == "stale_preview":
             assert model.task.read_text() == "A newer task\n"
             assert (Path(receipt["candidate"]) / "TASK.md").read_text() == "Create answer.md containing OK.\n"
-        if scenario == "stale_apply":
+        if scenario == "blocked_apply":
+            assert result.returncode == 2 and not receipt["ok"] and receipt["applied"], receipt
+            assert receipt["error_code"] == "RESULT_WRITE_FAILED", receipt
+            assert receipt["execution_status"] == "DONE", receipt
+            run = Path(receipt["artifacts"])
+            terminal = [row for row in map(json.loads, (run / "events.jsonl").read_text().splitlines())
+                        if row["event"] == "run_done"]
+            assert len(terminal) == 1 and terminal[0]["applied"] and terminal[0]["submitted"]
+            assert json.loads((run / "APPLY-STATUS.json").read_text())["status"] == "applied"
+            assert answer.read_text() == "OK\n"
+            answer.unlink()
+        elif scenario == "stale_apply":
             assert result.returncode != 0 and receipt["status"] == "FAILED", receipt
             assert "Source changed" in receipt["error"] and not answer.exists(), receipt
         else:

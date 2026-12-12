@@ -387,6 +387,34 @@ impl Run<'_> {
                 })
                 .collect();
             util::set_field(&mut result, "checks", JsonValue::Array(rows));
+            util::set_field(&mut result, "checks_scope", s("verified_candidate"));
+            if applied {
+                let changes = writable_snaps
+                    .iter()
+                    .filter_map(|(name, snapshot)| {
+                        let published = selection
+                            .files
+                            .get(name)
+                            .map_or(sky::candidate_delivery::NEW_OUTPUT_MODE, |file| {
+                                file.mode & 0o777
+                            });
+                        (published != snapshot.mode).then(|| {
+                            (
+                                name.clone(),
+                                obj(vec![
+                                    ("checked", n(snapshot.mode as u64)),
+                                    ("published", n(published as u64)),
+                                ]),
+                            )
+                        })
+                    })
+                    .collect();
+                util::set_field(
+                    &mut result,
+                    "applied_mode_changes",
+                    JsonValue::Object(changes),
+                );
+            }
         }
         if !ok && let Some(check) = failed_checks.last(response) {
             util::set_field(&mut result, "last_failed_check", check);
@@ -409,7 +437,31 @@ impl Run<'_> {
             util::set_field(&mut result, "work_reuse_key_v1", s(key));
         }
         record_cancel_source(&mut result, cancel_path.as_deref());
-        save_json(&run.join("RESULT.json"), &result)?;
+        // Publishing the receipt is the last fallible step. Never let a late
+        // write failure fall through to the pre-execution failure handler.
+        let publication = save_json(&run.join("RESULT.json"), &result);
+        let (status, result_ok) = if let Err(message) = &publication {
+            util::set_field(&mut result, "execution_status", s(status));
+            util::set_field(&mut result, "publication_error", s(message));
+            util::set_field(&mut result, "status", s("FAILED"));
+            util::set_field(&mut result, "ok", JsonValue::Bool(false));
+            if result.get("error").and_then(JsonValue::as_str).is_none() {
+                util::set_field(&mut result, "error", s(message));
+                util::set_field(&mut result, "error_code", s("RESULT_WRITE_FAILED"));
+            }
+            if applied {
+                util::set_field(
+                    &mut result,
+                    "next_step",
+                    s(
+                        "Changes were applied. Inspect APPLY-STATUS.json and the project before retrying.",
+                    ),
+                );
+            }
+            ("FAILED", false)
+        } else {
+            (status, result_ok)
+        };
         run_event(
             trace,
             "run_done",
@@ -429,7 +481,7 @@ impl Run<'_> {
                 ("elapsed_ms", n((seconds * 1000.0).round().max(0.0) as u64)),
             ],
         );
-        let code = if interruption.is_some() {
+        let code = if publication.is_err() || interruption.is_some() {
             2
         } else if result.get("ok") == Some(&JsonValue::Bool(true)) {
             0
