@@ -19,6 +19,7 @@ pub mod checks;
 #[doc(hidden)]
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod child_exit;
+pub mod choirboy;
 pub mod command;
 pub mod command_spec;
 pub mod container_engine;

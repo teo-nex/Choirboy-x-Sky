@@ -1021,6 +1021,7 @@ fn real_main() -> i32 {
             ("ok", sky::json::JsonValue::Bool(true)),
             ("version", util::s(VERSION)),
             ("name", util::s("sky-rs")),
+            ("choirboy", sky::choirboy::metadata()),
         ];
         if let Some(commit) = option_env!("SKY_BUILD_COMMIT") {
             fields.push(("source_commit", util::s(commit)));

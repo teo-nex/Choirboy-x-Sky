@@ -81,7 +81,18 @@ pub fn run_resume(
         }
     };
 
-    let max_context_bytes = remaining_init.max_context_bytes;
+    let max_context_bytes = match crate::choirboy::history_budget(remaining_init.max_context_bytes)
+    {
+        Ok(limit) => limit,
+        Err(error) => {
+            session.close();
+            return Outcome {
+                messages,
+                turns: Vec::new(),
+                error: Some(error.into()),
+            };
+        }
+    };
 
     if let Err(e) = crate::model_tool_result::validate_public_history(
         &messages,

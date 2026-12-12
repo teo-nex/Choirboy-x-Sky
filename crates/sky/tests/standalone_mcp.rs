@@ -77,6 +77,26 @@ fn answer_turn(mut stream: TcpStream, turn: usize) {
     let mut body = vec![0; length];
     input.read_exact(&mut body).unwrap();
     let request = json::parse(std::str::from_utf8(&body).unwrap()).unwrap();
+    let messages = request.get("messages").unwrap().as_array().unwrap();
+    assert_eq!(
+        messages[0].get("role").and_then(JsonValue::as_str),
+        Some("system")
+    );
+    assert_eq!(
+        messages[1].get("role").and_then(JsonValue::as_str),
+        Some("user")
+    );
+    let memory = messages[1]
+        .get("content")
+        .and_then(JsonValue::as_str)
+        .unwrap();
+    assert!(memory.contains(sky::choirboy::SHA256));
+    assert_eq!(
+        json::stringify(&request)
+            .matches("<choirboy-context>")
+            .count(),
+        1
+    );
     let tools = request.get("tools").unwrap().as_array().unwrap();
     let names: Vec<_> = tools
         .iter()

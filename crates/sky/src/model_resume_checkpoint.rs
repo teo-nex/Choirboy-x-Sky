@@ -718,13 +718,14 @@ impl<'s, 'a, 'h, 'supervisor, 'roots> Checkpoint<'s, 'a, 'h, 'supervisor, 'roots
 
         let tools = session.reserve_turn(cancel)?;
 
-        let outcome = crate::one_turn::run_with_tool_limit(
+        let outcome = crate::one_turn::run_with_limits(
             client,
             history,
             tools,
             effective_deadline,
             cancel,
             remaining.max_tool_calls,
+            remaining.max_context_bytes,
         );
 
         let tool_error = close_on_tool_error

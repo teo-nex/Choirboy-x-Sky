@@ -55,14 +55,16 @@ def main():
                      goal='Change VALUE from 1 to 2 in main.py. Preserve all other files.',
                      inputs=inputs, scope=dict(write=writes), checks=['acceptance'], commands=['build'],
                      context=dict(summary='Only selected paths and checks are granted.'),
-                     requirements=[dict(text=fixtures['TASK.md'].decode(), source='TASK.md', checks=['acceptance'])],
+                     # Keep this fixture focused on writable paths. File-sourced requirements
+                     # have their own pre-read slot, covered by prefill_policy_cli.py.
+                     requirements=[dict(text=fixtures['TASK.md'].decode(), source='user', checks=['acceptance'])],
                      budgets=budget)
         check = dict(id='acceptance', argv=['python3', '-B', 'acceptance.py'], cwd='.', timeout=30)
         policy = dict(read=list(fixtures), write=writes, checks=[check],
                       commands=[dict(check, id='build')], budgets=copy.deepcopy(budget))
         caller = [dict(role='user', content='Read the task, make the permitted change, then finish.')]
         request = dict(messages=caller, limits=dict(max_turns=20,
-                       max_tool_calls=7 if name == 'small_tool_limit' else 64,
+                       max_tool_calls=7 if name in ('small_tool_limit', 'small_contract_limit') else 64,
                        max_context_bytes=tight_context if name == 'tight_context' else 128000),
                        timeout_ms=120000, cancelled=name == 'cancelled')
         for filename, value in [('draft.json', draft), ('policy.json', policy), ('request.json', request)]:
@@ -113,6 +115,8 @@ def main():
         thread.start()
         config = dict(base_url=f'http://127.0.0.1:{server.server_port}/v1', model='fixture',
                       api_key_env='SKY_PREFILL_FIXTURE_KEY', max_output_tokens=256, reasoning_effort='medium')
+        if name != 'control':
+            config['economy'] = dict(prefill_sources=True)
         (work/'client.json').write_text(json.dumps(config))
         try:
             process = subprocess.run([str(binary), 'model', '--contract', str(work/'task.contract'),
@@ -134,19 +138,26 @@ def main():
         else:
             assert received and result.get('error') is None, (name, result)
             messages = received[0]['messages']
-            assert messages[2:2+len(caller)] == caller, 'caller prefix changed'
+            assert messages[1]['role'] == 'user' and '<choirboy-context>' in messages[1]['content']
+            assert messages[3:3+len(caller)] == caller, 'caller prefix changed'
             preloaded = [m for m in messages if m.get('role') == 'tool']
             assert len(preloaded) == expected_prefill, (name, messages)
             assert ('Controller pre-read results follow' in messages[0]['content']) == bool(expected_prefill)
             if expected_prefill:
                 assert any('VALUE = 1' in m['content'] for m in preloaded)
                 assert all('"ok":true' in m['content'] for m in preloaded)
+                assert all('1: ' in m['content'] for m in preloaded), 'Expected numbered read results'
+                reads = [json.loads(c['function']['arguments'])['path'] for m in messages
+                         if m['role'] == 'assistant' for c in m['tool_calls']]
+                assert reads == writes
                 assert all(m['tool_call_id'].startswith('sky_controller_prefill_') for m in preloaded)
             wire = json.dumps(messages)
             assert 'READONLY_SENTINEL_NOT_REQUESTED' not in wire
             assert 'POLICY_ONLY_SENTINEL_NOT_SELECTED' not in wire
             assert 'synthetic-loopback-only' not in wire
-            if name == 'control':
+            # Measure this binary's own no-prefill prefix. The control build can use
+            # a different verification workflow, with a different system prompt length.
+            if name == 'small_tool_limit':
                 tight_context = len(json.dumps(messages, ensure_ascii=False, separators=(',', ':')).encode())+200
             if name == 'untrusted':
                 assert 'PREFILL_UNTRUSTED' not in messages[0]['content']

@@ -66,7 +66,29 @@ command([binary,'install','--prefix',prefix,'--sha256',expected])
 assert sky('verify')['ok']
 identity=json.loads(command([installed,'--version']).stdout)
 assert identity.get('source_commit') == commit, identity
-report('clean-install',commit=commit,version=identity['version'])
+choirboy=identity['choirboy']
+assert choirboy['mode']=='embedded'
+manifest=json.loads((prefix/'INSTALL.json').read_text(encoding='utf-8'))
+assert manifest['choirboy']==choirboy
+assert manifest['choirboy_license']==(root/'CHOIRBOY-LICENSE.txt').read_text(encoding='utf-8')
+assert choirboy['context_sha256']=='f66ffc87e54bac6dedc775b3e1cc4a9dbb343ea65057fe8b6b70a73db4327744'
+report('clean-install',commit=commit,version=identity['version'],choirboy=choirboy)
+
+def verify_memory(request):
+    messages = request['messages']
+    assert messages[0]['role'] == 'system'
+    assert messages[1]['role'] == 'user'
+    assert messages[2]['content'].startswith('Task contract data:\n')
+    assert json.dumps(messages).count('<choirboy-context>') == 1
+    memory = messages[1]['content']
+    marker, sep, body = memory.partition('<choirboy-context>\n')
+    assert sep and body.endswith('</choirboy-context>')
+    assert f'context_sha256="{choirboy["context_sha256"]}"' in marker
+    fixed = body.removesuffix('</choirboy-context>').encode('utf-8')
+    assert hashlib.sha256(fixed).hexdigest() == choirboy['context_sha256']
+    encoded = json.dumps(messages[1], separators=(',', ':'), ensure_ascii=False).encode('utf-8')
+    assert len(encoded) + 1 == choirboy['message_bytes']
+
 
 requests=[]
 demo_turns=[
@@ -81,6 +103,7 @@ class Fixture(BaseHTTPRequestHandler):
         pass
     def do_POST(self):
         request=json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+        verify_memory(request)
         model=request.get('model')
         names=[t.get('function',{}).get('name') for t in request.get('tools',[])]
         if model == 'fixture-demo':
@@ -154,7 +177,20 @@ with local_provider() as provider:
     assert json.loads(command([installed,'agent-config','--base',prefix,'--codex']).stdout)['mcp']==registration['mcp']
     assert (profile/'config.toml').read_bytes()==data
     assert tomllib.loads(data.decode())['mcp_servers']['sky']['args']==registration['mcp']['args']
-    report('agent-config',idempotent=True,existing_settings_preserved=True)
+    expected_command = registration['mcp']['command']
+    assert Path(expected_command).samefile(installed)
+    clients = ['pi', 'omp', 'hermes', 'dsh', 'opencode', 'command-code']
+    for client in clients:
+        fragment = sky('agent-config','--client',client)
+        if client == 'dsh':
+            entry = fragment[0]['insert'][0]['config']
+        elif client == 'opencode':
+            command_line = fragment['mcp']['sky']['command']
+            entry = dict(command=command_line[0], args=command_line[1:])
+        else:
+            entry = fragment['mcp_servers' if client == 'hermes' else 'mcpServers']['sky']
+        assert entry['command'] == expected_command and entry['args'] == registration['mcp']['args'], client
+    report('agent-config',idempotent=True,existing_settings_preserved=True,clients=['codex',*clients])
     if system=='Windows':
         bad=sky('run','--apply','--project',project,'--task','Create a.txt and modify existing.md','--create','a.txt','--write','existing.md','--check',check,code=2)
         assert 'verified candidates only' in bad['error'] and not (project/'a.txt').exists() and not requests
@@ -257,4 +293,4 @@ with local_provider() as provider:
         assert (Path(demo['result']['candidate'])/'sample.py').read_bytes() == b'VALUE = 7\n'
         assert len(demo_requests)==2
         report('windows-host-demo',candidate_verified=True,fixture_model_calls=len(demo_requests))
-report('pass', commit=commit)
+report('pass', commit=commit, choirboy_verified_requests=len(requests) + len(demo_requests))

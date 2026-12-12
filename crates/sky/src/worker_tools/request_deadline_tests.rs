@@ -98,7 +98,20 @@ fn resume_loop_allows_correction_after_denied_read() {
                 .trim()
                 .parse()
                 .unwrap();
-            sock.read_exact(&mut vec![0; len]).unwrap();
+            let mut body = vec![0; len];
+            sock.read_exact(&mut body).unwrap();
+            let request = json::parse(std::str::from_utf8(&body).unwrap()).unwrap();
+            let messages = request.get("messages").unwrap().as_array().unwrap();
+            let memory = messages[0]
+                .get("content")
+                .and_then(JsonValue::as_str)
+                .unwrap();
+            assert!(memory.contains(crate::choirboy::SHA256));
+            assert_eq!(memory.matches("<choirboy-context>").count(), 1);
+            assert_eq!(
+                messages[1].get("content").and_then(JsonValue::as_str),
+                Some("read the selected file")
+            );
             write!(sock,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{}",response.len(),response).unwrap();
         }
     });
@@ -125,6 +138,7 @@ fn resume_loop_allows_correction_after_denied_read() {
     }
     let result = run_resume(&client, msgs, &mut session, nonce, deadline, &cancel);
     assert_eq!(result.turns.len(), 2, "{:?}", result.error);
+    assert!(!json::stringify(&result.messages).contains("choirboy-delivery"));
     assert_eq!(
         result.turns[0].tool_results[0]
             .get("code")

@@ -154,6 +154,11 @@ pub fn install(prefix: &Path, expected: Option<&str>) -> Result<JsonValue, Strin
             ("version", s(VERSION)),
             ("prefix", s(prefix_text)),
             ("binary_sha256", s(digest)),
+            ("choirboy", sky::choirboy::metadata()),
+            (
+                "choirboy_license",
+                s(include_str!("../../../choirboy/CHOIRBOY-LICENSE.txt")),
+            ),
         ]);
         util::save_json(&stage.join("INSTALL.json"), &marker)?;
         fs::rename(&stage, &prefix).map_err(|e| format!("cannot publish installation: {e}"))
@@ -166,6 +171,7 @@ pub fn install(prefix: &Path, expected: Option<&str>) -> Result<JsonValue, Strin
     Ok(obj(vec![
         ("ok", JsonValue::Bool(true)),
         ("installed", s(prefix_text)),
+        ("choirboy", sky::choirboy::metadata()),
         (
             "command",
             s(prefix.join(executable()).display().to_string()),

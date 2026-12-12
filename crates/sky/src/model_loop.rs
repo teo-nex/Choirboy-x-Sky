@@ -160,10 +160,11 @@ impl Session<'_> {
         deadline: Deadline,
         cancel: &AtomicBool,
     ) -> Result<(), String> {
+        let wire_limit = self.limits.max_context_bytes;
         self.initialize(client, initial, tools, deadline, cancel)?;
         loop {
             let until = deadline.min(tools.deadline());
-            let outcome = self.request(client, tools, until, cancel)?;
+            let outcome = self.request(client, tools, until, cancel, wire_limit)?;
             let step = self.consume(&outcome, tools, until, cancel);
             self.turns.push(outcome);
             match step? {
@@ -199,7 +200,7 @@ impl Session<'_> {
         deadline: Deadline,
         cancel: &AtomicBool,
     ) -> Result<(), String> {
-        let limits = &self.limits;
+        let limits = &mut self.limits;
         let effective_deadline = deadline.min(tools.deadline());
         if limits.max_turns > 40
             || (limits.max_tool_calls != usize::MAX && limits.max_tool_calls > 128)
@@ -208,6 +209,8 @@ impl Session<'_> {
             return Err(INVALID_ARGUMENT.into());
         }
         model_history::validate_initial(messages, limits.max_context_bytes)?;
+        // Reserve the fixed memory message before planning pre-reads and compacting history.
+        limits.max_context_bytes = crate::choirboy::history_budget(limits.max_context_bytes)?;
         let mut compiled = compile_briefing_messages(
             &tools.prepared().authority().draft,
             messages,
@@ -253,6 +256,7 @@ impl Session<'_> {
         tools: &mut Tools,
         until: Deadline,
         cancel: &AtomicBool,
+        wire_limit: usize,
     ) -> Result<one_turn::Outcome, String> {
         if cancel.load(Ordering::Relaxed) {
             return Err(CANCELLED.into());
@@ -273,8 +277,15 @@ impl Session<'_> {
             return Err("TOOL_BUDGET_EXCEEDED".into());
         }
         self.corrections.reserve_report_request()?;
-        let outcome =
-            one_turn::run_with_tool_limit(client, &self.messages, tools, until, cancel, remaining);
+        let outcome = one_turn::run_with_limits(
+            client,
+            &self.messages,
+            tools,
+            until,
+            cancel,
+            remaining,
+            wire_limit,
+        );
         turn::finish(number, started, &outcome);
         Ok(outcome)
     }

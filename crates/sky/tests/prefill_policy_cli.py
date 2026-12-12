@@ -64,7 +64,7 @@ def main():
         if name=='cancelled':assert not seen and result.get('error')=='CANCELLED' and result['tools_used']==0,result
         else:
             assert len(seen)==1 and result.get('error') is None and result['tools_used']==expected,result
-            messages=seen[0]['messages'];assert messages[2:2+len(caller)]==caller
+            messages=seen[0]['messages'];assert messages[3:3+len(caller)]==caller
             preloaded=[m for m in messages if m.get('role')=='tool'];assert len(preloaded)==expected,(name,messages)
             assert ('Controller pre-read results follow'in messages[0]['content'])==bool(expected)
             calls=[call for m in messages if m.get('role')=='assistant' for call in m.get('tool_calls',[])]

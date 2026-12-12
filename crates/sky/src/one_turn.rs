@@ -53,6 +53,33 @@ pub fn run_with_tool_limit(
     cancel: &AtomicBool,
     max_tool_calls: usize,
 ) -> Outcome {
+    let prepared = tools.prepared();
+    let limit = prepared
+        .authority()
+        .draft
+        .budgets
+        .context_chars
+        .min(prepared.policy().budgets.context_chars) as usize;
+    run_with_limits(
+        client,
+        messages,
+        tools,
+        deadline,
+        cancel,
+        max_tool_calls,
+        limit,
+    )
+}
+
+pub(crate) fn run_with_limits(
+    client: &Client,
+    messages: &JsonValue,
+    tools: &mut Tools,
+    deadline: impl Into<Deadline>,
+    cancel: &AtomicBool,
+    max_tool_calls: usize,
+    max_context_bytes: usize,
+) -> Outcome {
     let deadline: Deadline = deadline.into();
     let effective_deadline = deadline.min(tools.deadline());
     tools.set_request_deadline(deadline);
@@ -162,14 +189,18 @@ pub fn run_with_tool_limit(
     let wire_tools = crate::model_names::tools(&tools_arg);
     let mut rejected = None;
     let model_started = std::time::Instant::now();
-    let reply = client.complete_with_rejected_json(
-        &wire_messages,
-        &wire_tools,
-        messages,
-        effective_deadline,
-        cancel,
-        &mut rejected,
-    );
+    let reply = crate::choirboy::attach(&mut wire_messages, max_context_bytes)
+        .map_err(str::to_owned)
+        .and_then(|()| {
+            client.complete_with_rejected_json(
+                &wire_messages,
+                &wire_tools,
+                messages,
+                effective_deadline,
+                cancel,
+                &mut rejected,
+            )
+        });
     if crate::telemetry::enabled() {
         let (status, usage) = match &reply {
             Ok(turn) => ("received", turn.usage.as_ref()),
