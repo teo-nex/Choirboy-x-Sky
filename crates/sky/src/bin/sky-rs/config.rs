@@ -7,6 +7,7 @@
 //! Local gateways use the core protocol directly. For HTTPS providers the
 //! launcher creates a temporary worker route and retains the upstream key.
 
+use sky::container_engine::expected_image_architecture;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -271,14 +272,6 @@ fn create_config(opts: &Opts) -> Result<ConfigFile, String> {
         .validate()
         .map_err(|e| format!("Invalid setup configuration: {e}"))?;
     Ok(config)
-}
-
-fn expected_image_architecture() -> &'static str {
-    if cfg!(target_os = "macos") && cfg!(target_arch = "aarch64") {
-        "arm64"
-    } else {
-        "amd64"
-    }
 }
 
 fn bounded_pipe(mut reader: impl Read) -> std::io::Result<Vec<u8>> {
@@ -923,8 +916,8 @@ mod tests {
     }
 
     #[test]
-    fn image_architecture_matches_python_platform_rule() {
-        let expected = if cfg!(target_os = "macos") && cfg!(target_arch = "aarch64") {
+    fn image_architecture_matches_native_cpu() {
+        let expected = if std::env::consts::ARCH == "aarch64" {
             "arm64"
         } else {
             "amd64"

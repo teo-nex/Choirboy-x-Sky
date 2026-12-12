@@ -177,9 +177,8 @@ fn str_array(value: Option<&crate::json::JsonValue>) -> Option<Vec<String>> {
         .collect()
 }
 
-fn expected_image_architecture() -> &'static str {
-    // Native-architecture images only, mirroring the Python setup contract:
-    // arm64 on Apple silicon/arm64 hosts, amd64 on x86_64.
+/// Native OCI architecture shared by setup and runtime image validation.
+pub fn expected_image_architecture() -> &'static str {
     if cfg!(target_arch = "aarch64") {
         "arm64"
     } else {
