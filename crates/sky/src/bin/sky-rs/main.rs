@@ -85,6 +85,7 @@ fn command_spec(command: &str) -> Option<CommandSpec> {
                 "provider",
                 "key-env",
                 "image",
+                "project",
                 "engine",
                 "engine-endpoint",
                 "reasoning-effort",
@@ -96,7 +97,7 @@ fn command_spec(command: &str) -> Option<CommandSpec> {
         },
         "doctor" => CommandSpec {
             booleans: &["check-model"],
-            values: &["base"],
+            values: &["base", "project"],
             positional_run: false,
         },
         "config" => CommandSpec {
@@ -439,6 +440,8 @@ model options:
                                max 64000); reasoning is charged against it
 
 engine options:
+  --project DIR                bind an approved container image to one project
+                               on an already configured OCI installation
   --pull-image                 pull the immutable image
   --engine-endpoint ENDPOINT   local engine socket/pipe
   --python PATH                Python used by host/native checks
@@ -460,10 +463,11 @@ can cut a reply short and surface as OUTPUT_LIMIT.
 "#
         }
         "doctor" => {
-            r#"usage: sky-rs doctor [-h] [--base DIR] [--check-model]
+            r#"usage: sky-rs doctor [-h] [--base DIR] [--project DIR] [--check-model]
 
 Verify installation integrity, configured isolation, disk space and credential
-presence. --check-model sends one bounded completion and may use quota.
+presence. Pass --project DIR to verify the OCI image resolved for that project.
+--check-model sends one bounded completion and may use quota.
 "#
         }
         "run" => {

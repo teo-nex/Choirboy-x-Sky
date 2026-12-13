@@ -66,7 +66,12 @@ impl Run<'_> {
             cancel_path,
             ..
         } = self;
-        let Plan { base, config, .. } = &self.plan;
+        let Plan {
+            base,
+            config,
+            oci_profile,
+            ..
+        } = &self.plan;
         let engine = self.plan.engine;
         let run_deadline = self.deadline();
         let (worker_config, bridge) = match route {
@@ -98,6 +103,7 @@ impl Run<'_> {
             bridge.as_ref(),
             engine,
             base,
+            oci_profile,
             cancel_path.as_deref(),
             run_deadline,
         )
@@ -143,6 +149,7 @@ fn spawn_worker(
     bridge: Option<&crate::provider::Bridge>,
     engine: Engine,
     base: &Path,
+    oci_profile: &Path,
     external_cancel: Option<&Path>,
     deadline: Instant,
 ) -> Result<WorkerExit, String> {
@@ -209,7 +216,7 @@ fn spawn_worker(
         command.env("SKY_HOST_CHECKS", "1");
     }
     if matches!(engine, Engine::Docker | Engine::Podman) {
-        command.env("SKY_STANDALONE_OCI", base.join("runtime/engine.json"));
+        command.env("SKY_STANDALONE_OCI", oci_profile);
     }
     if matches!(engine, Engine::NativeMacos | Engine::Host)
         && let Some(python) = configured_python(base)?

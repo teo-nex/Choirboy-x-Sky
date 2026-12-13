@@ -279,6 +279,10 @@ pub fn uninstall(prefix: &Path, opts: &Opts) -> Result<JsonValue, String> {
                 .strip_prefix("policies/")
                 .and_then(|s| s.strip_suffix(".json"))
                 .is_some_and(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()));
+            let project_profile = name
+                .strip_prefix("runtime/projects/")
+                .and_then(|s| s.strip_suffix(".json"))
+                .is_some_and(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()));
             let codex_record = name
                 .strip_prefix("codex-registrations/")
                 .and_then(|s| s.strip_suffix(".json"))
@@ -291,13 +295,14 @@ pub fn uninstall(prefix: &Path, opts: &Opts) -> Result<JsonValue, String> {
                         | "auth"
                         | "bin"
                         | "runtime"
+                        | "runtime/projects"
                         | "integrations"
                         | super::registration::RECORD_DIR
                 ) || name.starts_with("runs/"))
             {
                 todo.push(path);
             } else if (kind.is_file()
-                && (allowed.contains(name.as_str()) || policy || codex_record))
+                && (allowed.contains(name.as_str()) || policy || project_profile || codex_record))
                 || (name.starts_with("runs/") && !kind.is_dir())
             {
                 files.push(path);

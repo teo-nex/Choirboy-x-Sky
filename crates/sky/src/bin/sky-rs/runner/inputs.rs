@@ -166,6 +166,13 @@ impl Plan {
             None => base_config,
         };
         let engine = engine::resolve(opts.one("engine"), engine::installed(&base).as_deref())?;
+        let (oci_profile, check_image) = if matches!(engine, Engine::Docker | Engine::Podman) {
+            let profile = engine::resolve_oci_profile(&base, &project)?;
+            let image_id = engine::profile_image_id(&profile);
+            (profile, image_id)
+        } else {
+            (base.join("runtime/engine.json"), None)
+        };
 
         let task_file = opts.one("task-file");
         let task_stdin = if opts.flag("task-stdin") {
@@ -264,6 +271,8 @@ impl Plan {
             base,
             project,
             engine,
+            oci_profile,
+            check_image,
             config,
             commands,
             selection,

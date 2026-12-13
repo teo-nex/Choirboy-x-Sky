@@ -63,8 +63,12 @@ pub(super) fn environment(base: &Path, project: &Path) -> Result<String, String>
     };
     #[cfg(not(any(unix, windows)))]
     let identity = String::new();
-    let engine_file =
-        Root::open(base)?.read("runtime/engine.json", json::MAX_CONTROL_JSON_BYTES)?;
+    let engine_relpath = crate::engine::resolve_oci_profile(base, project)
+        .ok()
+        .and_then(|path| path.strip_prefix(base).ok().map(Path::to_path_buf))
+        .and_then(|rel| rel.to_str().map(|s| s.replace('\\', "/")))
+        .unwrap_or_else(|| "runtime/engine.json".to_string());
+    let engine_file = Root::open(base)?.read(&engine_relpath, json::MAX_CONTROL_JSON_BYTES)?;
     Ok(hash(obj(vec![
         ("schema", s(KEY)),
         ("launcher", s(binary_digest()?)),
