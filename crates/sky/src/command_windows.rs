@@ -201,24 +201,7 @@ pub fn execute_until(
         ),
         ("timeout".into(), J::Number(remaining.to_string())),
     ]));
-    let raw_job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
-    if raw_job.is_null() {
-        return Err(failed());
-    }
-    let job = unsafe { File::from_raw_handle(raw_job) };
-    let mut limits: ExtendedLimits = unsafe { std::mem::zeroed() };
-    limits.basic.flags = 0x2000;
-    if unsafe {
-        SetInformationJobObject(
-            job.as_raw_handle(),
-            9,
-            (&limits as *const ExtendedLimits).cast(),
-            std::mem::size_of::<ExtendedLimits>() as u32,
-        )
-    } == 0
-    {
-        return Err(failed());
-    }
+    let job = kill_on_close_job()?;
     let system_root = system_windows_directory()?;
     let mut command = Command::new(&deployment.python);
     command
@@ -426,4 +409,42 @@ pub fn execute_until(
         stderr: stderr.chars().take(12000).collect(),
         output_truncated: truncated,
     })
+}
+
+fn kill_on_close_job() -> Result<File, String> {
+    let raw_job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+    if raw_job.is_null() {
+        return Err(failed());
+    }
+    let job = unsafe { File::from_raw_handle(raw_job) };
+    let mut limits: ExtendedLimits = unsafe { std::mem::zeroed() };
+    limits.basic.flags = 0x2000;
+    if unsafe {
+        SetInformationJobObject(
+            job.as_raw_handle(),
+            9,
+            (&limits as *const ExtendedLimits).cast(),
+            std::mem::size_of::<ExtendedLimits>() as u32,
+        )
+    } == 0
+    {
+        return Err(failed());
+    }
+    Ok(job)
+}
+
+/// Keep the returned job alive until the CLI exits. Closing it terminates
+/// remaining child processes, including on timeout or output overflow.
+pub fn spawn_in_job(command: &mut Command) -> Result<(std::process::Child, File), String> {
+    let job = kill_on_close_job()?;
+    let mut child = command
+        .creation_flags(0x0800_0000)
+        .spawn()
+        .map_err(|_| failed())?;
+    if unsafe { AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle()) } == 0 {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(failed());
+    }
+    Ok((child, job))
 }

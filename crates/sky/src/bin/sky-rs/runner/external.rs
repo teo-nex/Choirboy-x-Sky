@@ -90,6 +90,8 @@ impl Stage {
                     continue;
                 }
                 let name = relative.to_str().ok_or(SCOPE)?.to_owned();
+                #[cfg(windows)]
+                let name = name.replace('\\', "/");
                 let before = self.files.get(&name);
                 if !kind.is_file()
                     || before.is_none() && !plan.scope.creates.contains(&name)

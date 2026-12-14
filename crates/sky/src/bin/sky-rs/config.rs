@@ -713,7 +713,7 @@ fn setup_with_catalog(
         );
     }
     let mut config = create_config(opts)?;
-    if config.provider_name == "antigravity" && requested == Some("host") {
+    if !cfg!(windows) && config.provider_name == "antigravity" && requested == Some("host") {
         return Err("Antigravity requires isolated Sky checks".into());
     }
     super::install::verify(base).map_err(|error| {

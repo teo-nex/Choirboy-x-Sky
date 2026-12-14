@@ -315,4 +315,4 @@ mod truncate_unicode_lossy_tests {
 #[path = "command_windows.rs"]
 mod windows_impl;
 #[cfg(target_os = "windows")]
-pub use windows_impl::{execute, execute_until};
+pub use windows_impl::{execute, execute_until, spawn_in_job};

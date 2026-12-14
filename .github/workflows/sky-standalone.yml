@@ -80,7 +80,7 @@ jobs:
           BINARY: ${{ matrix.binary }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          for previous in 4.9 4.9.1 4.9.2 5.0.2 5.0.3; do
+          for previous in 4.9 4.9.1 4.9.2 5.0.2 5.0.3 5.0.4; do
             name="sky-native-0.1.0-beta.${previous}-$PLATFORM.tar.gz"
             archive="$RUNNER_TEMP/$name"
             url="https://github.com/teo-nex/Sky/releases/download/v0.1.0-beta.${previous}/$name"
@@ -92,6 +92,7 @@ jobs:
                 4.9.2) run_id=48908013227 ;;
                 5.0.2) run_id=49277199666 ;;
                 5.0.3) run_id=49309752551 ;;
+                5.0.4) run_id=49331713909 ;;
                 *) exit 1 ;;
               esac
               previous_dir="$RUNNER_TEMP/sky-previous-$previous"
@@ -104,6 +105,10 @@ jobs:
         if: matrix.platform == 'macos-arm64'
         shell: bash
         run: python -B crates/sky/tests/antigravity_cli.py "$RUNNER_TEMP/sky-native-smoke/installed/bin/sky-rs"
+      - name: Check Windows Antigravity CLI, MCP and built-in checks
+        if: matrix.platform == 'windows-x86_64'
+        shell: pwsh
+        run: python -B crates/sky/tests/antigravity_windows.py "$env:RUNNER_TEMP/sky-native-smoke/installed/bin/sky-rs.exe"
       - name: Run installed CLI and MCP task smoke
         shell: bash
         env:

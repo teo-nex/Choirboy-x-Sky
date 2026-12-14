@@ -58,25 +58,25 @@ On `SUCCEEDED`, inspect the returned `verified_artifact` or open the candidate o
 
 ## Build and install
 
-Download the archive for your OS and the separate `SHA256SUMS` from the public release. The table gives the checksum command for each archive. Match its SHA-256 to the line with the exact archive name before extracting it. Run the install commands below from the extracted directory. Allow at least 5 GiB of free space on the installation volume for runs. [v5 Beta downloads](https://github.com/teo-nex/Sky/releases/tag/v0.1.0-beta.5.0.4) · [Latest release](https://github.com/teo-nex/Sky/releases/latest)
+Download the archive for your OS and the separate `SHA256SUMS` from the public release. The table gives the checksum command for each archive. Match its SHA-256 to the line with the exact archive name before extracting it. Run the install commands below from the extracted directory. Allow at least 5 GiB of free space on the installation volume for runs. [v5 Beta downloads](https://github.com/teo-nex/Sky/releases/tag/v0.1.0-beta.5.0.5) · [Latest release](https://github.com/teo-nex/Sky/releases/latest)
 
 | Platform | Check the downloaded archive |
 | --- | --- |
-| macOS Apple Silicon | `shasum -a 256 sky-native-0.1.0-beta.5.0.4-macos-arm64.tar.gz` |
-| Windows x64, PowerShell | `Get-FileHash -Algorithm SHA256 .\sky-native-0.1.0-beta.5.0.4-windows-x86_64.tar.gz` |
-| Linux x64 | `sha256sum sky-native-0.1.0-beta.5.0.4-linux-x86_64.tar.gz` |
+| macOS Apple Silicon | `shasum -a 256 sky-native-0.1.0-beta.5.0.5-macos-arm64.tar.gz` |
+| Windows x64, PowerShell | `Get-FileHash -Algorithm SHA256 .\sky-native-0.1.0-beta.5.0.5-windows-x86_64.tar.gz` |
+| Linux x64 | `sha256sum sky-native-0.1.0-beta.5.0.5-linux-x86_64.tar.gz` |
 
 On macOS or Linux, install and check the receipt in the same shell.
 
 ```sh
-SKY="$HOME/.sky-native-5.0.4/bin/sky-rs"
-./sky-rs install --prefix "$HOME/.sky-native-5.0.4" && "$SKY" verify
+SKY="$HOME/.sky-native-5.0.5/bin/sky-rs"
+./sky-rs install --prefix "$HOME/.sky-native-5.0.5" && "$SKY" verify
 ```
 
 In Windows PowerShell, keep this session open for setup.
 
 ```powershell
-$prefix = Join-Path $env:USERPROFILE '.sky-native-5.0.4'
+$prefix = Join-Path $env:USERPROFILE '.sky-native-5.0.5'
 $sky = Join-Path $prefix 'bin\sky-rs.exe'
 .\sky-rs.exe install --prefix $prefix
 if ($LASTEXITCODE -eq 0) { & $sky verify }
@@ -165,7 +165,7 @@ If a run reports `RESULT_WRITE_FAILED` or `publication_error`, inspect the recei
 
 ### Local Responses gateway
 
-Use a separate installation of Sky 5.0.4 or newer. Choose `loopback-responses` when the local gateway accepts streaming Responses requests, including function tools, at `POST /v1/responses`. Pass the base URL up to `/v1`. Sky accepts `127.0.0.1`, `localhost` and `[::1]` for this provider. The default gateway and `custom` continue to use Chat Completions.
+Use a separate installation of Sky 5.0.5 or newer. Choose `loopback-responses` when the local gateway accepts streaming Responses requests, including function tools, at `POST /v1/responses`. Pass the base URL up to `/v1`. Sky accepts `127.0.0.1`, `localhost` and `[::1]` for this provider. The default gateway and `custom` continue to use Chat Completions.
 
 Set `MODEL` to the exact route on the gateway. Export `SKY_API_KEY` in the environment that launches the client. This example uses the macOS sandbox. For Linux and Windows use the engine and image options above in place of `--native-sandbox`.
 

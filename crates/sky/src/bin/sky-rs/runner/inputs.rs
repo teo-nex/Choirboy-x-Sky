@@ -213,7 +213,7 @@ impl Plan {
                 || opts.flag("apply")
                 || opts.flag("stdio")
                 || opts.one("parent-feedback-control").is_some()
-                || engine == Engine::Host)
+                || (engine == Engine::Host && !cfg!(windows)))
         {
             return Err(
                 "Antigravity requires --scoped, isolated checks and candidate-only delivery".into(),
@@ -288,6 +288,15 @@ impl Plan {
             .map(|check| parse_acceptance_check(check))
             .collect::<Result<_, _>>()?;
         if engine == Engine::Host {
+            // Windows can check a candidate without running any user command.
+            if config.provider_name == "antigravity"
+                && (commands.is_empty()
+                    || commands
+                        .iter()
+                        .any(|args| !sky::builtin_check::supported(args)))
+            {
+                return Err("Antigravity host checks require sky-file-check".into());
+            }
             for argv in &commands {
                 host_check_supported(argv)?;
             }

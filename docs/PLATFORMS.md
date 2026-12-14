@@ -2,9 +2,9 @@
 
 ## Sky v5 Beta
 
-[5.0.4 downloads](https://github.com/teo-nex/Sky/releases/tag/v0.1.0-beta.5.0.4) · [5.0.4 platform checks and checksums](https://github.com/teo-nex/Sky/releases/download/v0.1.0-beta.5.0.4/QUALIFICATION.json) · [SSH setup](SKY-5-REMOTE.ru.md)
+[5.0.5 downloads](https://github.com/teo-nex/Sky/releases/tag/v0.1.0-beta.5.0.5) · [5.0.5 platform checks and checksums](https://github.com/teo-nex/Sky/releases/download/v0.1.0-beta.5.0.5/QUALIFICATION.json) · [SSH setup](SKY-5-REMOTE.ru.md)
 
-The [Antigravity CLI worker](ANTIGRAVITY-TEST.ru.md) is experimental. The offline macOS arm64 test exercises local CLI and MCP tasks with a simulated `agy` process and the native macOS sandbox. Live sign-in, model availability and billing depend on the account and remain unverified. See the linked qualification record for checks outside the platform matrix.
+The [Antigravity CLI worker](ANTIGRAVITY-TEST.ru.md) is experimental. Windows x64 supports built-in file checks and Docker Desktop. The Windows test exercises CLI and MCP with a simulated executable. The offline macOS arm64 test exercises local CLI and MCP tasks with a simulated `agy` process and the native macOS sandbox. Live sign-in, model availability and billing depend on the account and remain unverified. See the linked qualification record for checks outside the platform matrix.
 
 ## Previous release 5.0.3
 

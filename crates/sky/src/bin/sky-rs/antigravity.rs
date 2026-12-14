@@ -21,9 +21,6 @@ const CREDITS: &str = "AGY_CREDITS_NOT_DISABLED";
 pub(super) const EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 
 pub(super) fn validate_model(model: &str) -> Result<(), String> {
-    if !cfg!(unix) {
-        return Err("The agy worker requires macOS or Linux".into());
-    }
     let valid = sky::model_client::valid_model_name(model)
         && model.starts_with(|c: char| c.is_ascii_alphanumeric())
         && model.ends_with(|c: char| c.is_ascii_alphanumeric())
@@ -71,6 +68,13 @@ fn fingerprint(path: &Path) -> Result<String, String> {
             return Err(bad.into());
         }
     }
+    #[cfg(windows)]
+    if !path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+    {
+        return Err(bad.into());
+    }
     let mut file = std::fs::File::open(path).map_err(|_| bad)?;
     let mut hash = Context::new(&SHA256);
     let mut buf = [0; 65536];
@@ -111,7 +115,7 @@ pub(super) fn executable(base: &Path) -> Result<PathBuf, String> {
 }
 
 fn check_credits() -> Result<(), String> {
-    let home = std::env::var_os("HOME")
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .ok_or(CREDITS)?;
@@ -125,7 +129,7 @@ fn check_credits() -> Result<(), String> {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
 

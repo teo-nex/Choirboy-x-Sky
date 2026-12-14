@@ -69,6 +69,28 @@ fn command(exe: &Path, cwd: &Path) -> Command {
             command.env(name, value);
         }
     }
+    #[cfg(windows)]
+    {
+        for name in [
+            "SystemRoot",
+            "WINDIR",
+            "USERPROFILE",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "TEMP",
+            "TMP",
+            "USERNAME",
+            "PATHEXT",
+            "ComSpec",
+        ] {
+            if let Some(value) = std::env::var_os(name) {
+                command.env(name, value);
+            }
+        }
+        if let Some(profile) = std::env::var_os("USERPROFILE") {
+            command.env("HOME", profile);
+        }
+    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -127,6 +149,10 @@ fn run_cli(
         }
     };
     check()?;
+    #[cfg(windows)]
+    let (mut child, _job) =
+        sky::command::spawn_in_job(&mut command).map_err(|_| "AGY_LAUNCH_FAILED")?;
+    #[cfg(not(windows))]
     let mut child = command.spawn().map_err(|_| "AGY_LAUNCH_FAILED")?;
     let limit = if let Some(started) = started {
         *started = true;

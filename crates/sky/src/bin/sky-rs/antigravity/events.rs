@@ -136,7 +136,14 @@ pub(super) fn parse(
             .into());
         }
         if event == "init" {
-            if session.is_some() || get_str(body, "cwd").map(Path::new) != Some(cwd) {
+            let reported = Path::new(get_str(body, "cwd").ok_or(INVALID)?);
+            let mut same = reported == cwd;
+            if cfg!(windows) && !same && reported.is_absolute() {
+                same = reported
+                    .canonicalize()
+                    .is_ok_and(|path| cwd.canonicalize().is_ok_and(|expected| expected == path));
+            }
+            if session.is_some() || !same {
                 return Err(INVALID.into());
             }
             let id = get_str(&value, "conversation_id")
