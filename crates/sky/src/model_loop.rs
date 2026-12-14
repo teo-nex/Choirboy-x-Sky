@@ -298,13 +298,14 @@ impl Session<'_> {
         let draft = &tools.prepared().authority().draft;
         let selected = &draft.checks;
         let bytes = self.limits.max_context_bytes;
-        let result_budget =
-            receipt_budget(crate::model_completion::verified(turn, selected), bytes);
+        let complete = crate::model_completion::verified(turn, selected);
+        let result_budget = receipt_budget(complete, bytes);
+        let mut projected_results =
+            Vec::with_capacity(turn.tool_calls.len().min(turn.tool_results.len()));
         for (call, result) in turn.tool_calls.iter().zip(&turn.tool_results) {
-            if let Err(error) =
-                crate::model_tool_result::validate(call, result, selected, result_budget)
-            {
-                return self.invalid_history(error);
+            match crate::model_tool_result::project(call, result, selected, result_budget) {
+                Ok(projected) => projected_results.push(projected),
+                Err(error) => return self.invalid_history(error),
             }
         }
         if let Some(error) = &turn.error {
@@ -338,11 +339,12 @@ impl Session<'_> {
         if !recovery::ids_match(turn) {
             return Err(PROTOCOL_ERROR.into());
         }
-        match commit_validated_tool_turn(
+        match commit_projected_tool_turn(
             &mut self.notice,
             &mut self.messages,
             turn,
-            selected,
+            projected_results,
+            complete,
             bytes,
             until,
             cancel,
@@ -360,6 +362,7 @@ impl Session<'_> {
     fn invalid_history(&mut self, error: &str) -> Step {
         if error == PROTOCOL_ERROR {
             self.messages = JsonValue::Array(Vec::new());
+            self.notice.invalidate_cache();
         }
         Err(error.into())
     }

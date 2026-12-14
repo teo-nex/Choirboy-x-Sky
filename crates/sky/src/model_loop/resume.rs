@@ -110,6 +110,7 @@ pub fn run_resume(
     let mut committed = messages;
     let mut turns_record = Vec::new();
     let mut readonly_recovery_turn = None;
+    let mut notices = BudgetNotices::default();
 
     loop {
         if cancel.load(Ordering::SeqCst) {
@@ -302,7 +303,7 @@ pub fn run_resume(
         }
 
         let decision = commit_validated_tool_turn(
-            &mut BudgetNotices::default(),
+            &mut notices,
             &mut committed,
             &turn_outcome,
             &session.tools().prepared().authority().draft.checks,

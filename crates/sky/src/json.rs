@@ -110,8 +110,10 @@ impl JsonValue {
 }
 
 mod encoding;
+#[cfg(test)]
+pub(crate) use encoding::stringify_with_capacity;
 pub use encoding::{encoded_len, escaped_len, stringify};
-pub(crate) use encoding::{escape_str_into, write_request};
+pub(crate) use encoding::{escape_str_into, stringify_as_escaped_string_bounded, write_request};
 
 impl fmt::Display for JsonValue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -120,6 +122,7 @@ impl fmt::Display for JsonValue {
 }
 
 pub struct Parser<'a> {
+    input: &'a str,
     chars: &'a [u8],
     pos: usize,
     depth: usize,
@@ -138,6 +141,7 @@ impl<'a> Parser<'a> {
             ));
         }
         Ok(Parser {
+            input,
             chars: input.as_bytes(),
             pos: 0,
             depth: 0,
@@ -269,8 +273,8 @@ impl<'a> Parser<'a> {
             }
         }
 
-        let slice_str = std::str::from_utf8(&self.chars[start..self.pos])
-            .map_err(|e| format!("invalid UTF-8 in number: {e}"))?;
+        // Number grammar consumes only ASCII bytes, so both bounds sit on UTF-8 boundaries.
+        let slice_str = &self.input[start..self.pos];
         let _n: f64 = slice_str
             .parse()
             .map_err(|e| format!("invalid float {}: {e}", slice_str))?;
@@ -282,8 +286,31 @@ impl<'a> Parser<'a> {
             return Err("expected '\"' at start of string".to_string());
         }
         self.pos += 1;
+        let start = self.pos;
 
-        let mut out = String::new();
+        // Fast path: scan 8 bytes at a time for `"`, `\`, or `< 0x20`.
+        // Since `self.input` is valid UTF-8 and all delimiter bytes are ASCII,
+        // every returned offset sits on a valid UTF-8 char boundary.
+        let Some(first) = encoding::find_next_escape(self.chars, start) else {
+            self.pos = self.chars.len();
+            return Err("unterminated string".to_string());
+        };
+        match self.chars[first] {
+            b'"' => {
+                self.pos = first + 1;
+                return Ok(self.input[start..first].to_owned());
+            }
+            b if b < 0x20 => {
+                return Err(format!("unescaped control character {:02x} in string", b));
+            }
+            _ => {}
+        }
+
+        let remaining = self.chars.len() - start;
+        let mut out = String::with_capacity((first - start).saturating_add(128).min(remaining));
+        out.push_str(&self.input[start..first]);
+        self.pos = first;
+
         while self.pos < self.chars.len() {
             let b = self.chars[self.pos];
             if b == b'"' {
@@ -375,20 +402,13 @@ impl<'a> Parser<'a> {
             } else if b < 0x20 {
                 return Err(format!("unescaped control character {:02x} in string", b));
             } else {
-                let start = self.pos;
-                while let Some(&next) = self.chars.get(self.pos) {
-                    if next < 0x20 || matches!(next, b'"' | b'\\') {
-                        break;
-                    }
-                    self.pos += 1;
-                }
-                let text = std::str::from_utf8(&self.chars[start..self.pos]).map_err(|e| {
-                    format!(
-                        "invalid UTF-8 sequence in string at offset {}",
-                        start + e.valid_up_to()
-                    )
-                })?;
-                out.push_str(text);
+                let chunk_start = self.pos;
+                let Some(next) = encoding::find_next_escape(self.chars, chunk_start) else {
+                    self.pos = self.chars.len();
+                    return Err("unterminated string".to_string());
+                };
+                out.push_str(&self.input[chunk_start..next]);
+                self.pos = next;
             }
         }
         Err("unterminated string".to_string())
@@ -467,8 +487,9 @@ impl<'a> Parser<'a> {
         self.depth += 1;
         self.pos += 1; // skip '{'
 
-        let mut items = Vec::new();
-        let mut seen_keys = HashSet::new();
+        const SMALL_OBJECT_LINEAR_LIMIT: usize = 16;
+        let mut items: Vec<(String, JsonValue)> = Vec::new();
+        let mut seen_keys: Option<HashSet<String>> = None;
 
         self.skip_whitespace();
         if self.peek() == Some(b'}') {
@@ -483,8 +504,23 @@ impl<'a> Parser<'a> {
                 return Err("expected string key in object".to_string());
             }
             let key = self.parse_string()?;
-            if !seen_keys.insert(key.clone()) {
-                return Err(format!("duplicate key '{}' in JSON object", key));
+            if let Some(set) = &mut seen_keys {
+                if !set.insert(key.clone()) {
+                    return Err(format!("duplicate key '{}' in JSON object", key));
+                }
+            } else if items.len() < SMALL_OBJECT_LINEAR_LIMIT {
+                if items.iter().any(|(existing, _)| existing == &key) {
+                    return Err(format!("duplicate key '{}' in JSON object", key));
+                }
+            } else {
+                let mut set = HashSet::with_capacity(SMALL_OBJECT_LINEAR_LIMIT * 2);
+                for (existing, _) in &items {
+                    set.insert(existing.clone());
+                }
+                if !set.insert(key.clone()) {
+                    return Err(format!("duplicate key '{}' in JSON object", key));
+                }
+                seen_keys = Some(set);
             }
 
             self.skip_whitespace();
@@ -590,6 +626,61 @@ pub fn parse_worker_output(input: &str) -> Result<JsonValue, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_object_duplicate_key_enforced_across_linear_and_hashset_threshold() {
+        for count in [1, 15, 16, 17, 32] {
+            let fields: Vec<String> = (0..count).map(|i| format!(r#""k{i}":{i}"#)).collect();
+            let valid = format!("{{{}}}", fields.join(","));
+            let parsed = parse(&valid).unwrap();
+            assert_eq!(parsed.as_object().unwrap().len(), count);
+
+            for dup_pos in [0, count - 1] {
+                let dup = format!("{{{},\"k{dup_pos}\":999}}", fields.join(","));
+                let err = parse(&dup).unwrap_err();
+                assert!(
+                    err.contains(&format!("duplicate key 'k{dup_pos}'")),
+                    "count={count} dup_pos={dup_pos} err={err}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn parse_string_handles_swar_boundaries_escapes_utf8_and_errors() {
+        for pad in 0..=24 {
+            let plain = format!("{}é🦀{}", "x".repeat(pad), "y".repeat(24 - pad));
+            let wire = stringify(&JsonValue::String(plain.clone()));
+            assert_eq!(parse(&wire).unwrap(), JsonValue::String(plain));
+
+            let escaped = format!(
+                "{}\"quoted\"\\slash\n\t\x00é🦀{}",
+                "a".repeat(pad),
+                "b".repeat(24 - pad)
+            );
+            let wire = stringify(&JsonValue::String(escaped.clone()));
+            assert_eq!(parse(&wire).unwrap(), JsonValue::String(escaped));
+        }
+
+        for pad in 0..=9 {
+            let bad = format!("\"{}\x07tail\"", "a".repeat(pad));
+            assert!(
+                parse(&bad)
+                    .unwrap_err()
+                    .contains("unescaped control character 07")
+            );
+        }
+        assert!(
+            parse("\"unterminated_string_over_eight_bytes")
+                .unwrap_err()
+                .contains("unterminated")
+        );
+        assert!(
+            parse("\"escaped\\n_unterminated_over_eight_bytes")
+                .unwrap_err()
+                .contains("unterminated")
+        );
+    }
 
     #[test]
     fn encrypted_event_allowance_is_bounded_and_excludes_ordinary_fields() {
