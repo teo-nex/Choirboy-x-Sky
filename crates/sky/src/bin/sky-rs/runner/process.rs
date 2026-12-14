@@ -212,7 +212,7 @@ fn spawn_worker(
         command.env("SKY_HOST_CHECKS", "1");
     }
     if matches!(engine, Engine::Docker | Engine::Podman) {
-        command.env("SKY_STANDALONE_OCI", base.join("runtime/engine.json"));
+        command.env("SKY_STANDALONE_OCI", &plan.oci_profile);
     }
     if matches!(engine, Engine::NativeMacos | Engine::Host)
         && let Some(python) = configured_python(base)?

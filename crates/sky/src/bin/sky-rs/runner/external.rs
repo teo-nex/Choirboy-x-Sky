@@ -215,6 +215,7 @@ impl Run<'_> {
                     &self.run,
                     &self.plan.config,
                     self.check_backend,
+                    self.plan.check_image.as_deref(),
                     self.started,
                     &error,
                 );

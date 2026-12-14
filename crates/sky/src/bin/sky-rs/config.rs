@@ -529,6 +529,9 @@ fn chatgpt_catalog(base: &Path) -> Result<Vec<String>, String> {
 }
 
 pub fn setup(base: &Path, opts: &Opts) -> Result<JsonValue, String> {
+    if let Some(project) = opts.one("project") {
+        return setup_project_image(base, opts, project);
+    }
     if opts.flag("headless") {
         setup_with_catalog(base, opts, |base| {
             if !credentials_saved(base)? {
@@ -539,6 +542,126 @@ pub fn setup(base: &Path, opts: &Opts) -> Result<JsonValue, String> {
     } else {
         setup_with_catalog(base, opts, chatgpt_catalog)
     }
+}
+
+/// Binds an operator-approved container image to one canonical project path
+/// on an already-configured Docker/Podman installation without altering the
+/// installation's default image or model settings.
+fn setup_project_image(base: &Path, opts: &Opts, project_arg: &str) -> Result<JsonValue, String> {
+    if opts.flag("chatgpt")
+        || opts.flag("headless")
+        || ["agy-bin", "account", "google-project", "google-location", "effort"]
+            .iter().any(|key| opts.one(key).is_some())
+        || opts.flag("native-sandbox")
+        || opts.one("base-url").is_some()
+        || opts.one("model").is_some()
+        || opts.one("provider").is_some()
+        || opts.one("key-env").is_some()
+        || opts.one("reasoning-effort").is_some()
+        || opts.one("model-turn-seconds").is_some()
+        || opts.one("max-output-tokens").is_some()
+        || opts.one("python").is_some()
+        || opts.one("engine-endpoint").is_some()
+    {
+        return Err(
+            "Project image binding only accepts --project, --image, --pull-image, and matching --engine."
+                .into(),
+        );
+    }
+    let image = opts
+        .one("image")
+        .ok_or("Project image binding requires --image repository@sha256:digest or sha256:digest")?;
+    super::install::verify(base).map_err(|error| {
+        format!(
+            "Expected an installed Sky prefix at {}: {error}",
+            base.display()
+        )
+    })?;
+    let base_canonical =
+        std::fs::canonicalize(base).map_err(|e| format!("--base does not resolve: {e}"))?;
+    if !base_canonical.join("config.json").exists() {
+        return Err("Configure the base installation with setup before binding project images.".into());
+    }
+    let project = std::fs::canonicalize(project_arg)
+        .map_err(|e| format!("--project does not resolve: {e}"))?;
+    if !project.is_dir() {
+        return Err("--project must be an existing directory".into());
+    }
+    if project == base_canonical
+        || project.starts_with(&base_canonical)
+        || base_canonical.starts_with(&project)
+    {
+        return Err("Project and installation must be disjoint".into());
+    }
+    let project_str = project.to_str().ok_or("Non-Unicode project path")?;
+
+    let engine_path = base_canonical.join("runtime/engine.json");
+    let engine_text = sky::contract::read_control_file(&engine_path)
+        .map_err(|e| format!("Base OCI engine is not configured: {e}"))?;
+    let base_engine = sky::json::parse_control(&engine_text)
+        .map_err(|_| "Invalid base OCI engine configuration".to_string())?;
+    let kind = base_engine
+        .get("engine")
+        .and_then(JsonValue::as_str)
+        .filter(|s| matches!(*s, "docker" | "podman"))
+        .ok_or("Per-project images require a configured docker or podman installation")?;
+    if let Some(requested) = opts.one("engine")
+        && requested != kind
+    {
+        return Err(format!(
+            "Requested --engine {requested} does not match installed engine {kind}"
+        ));
+    }
+    let binary = PathBuf::from(
+        base_engine
+            .get("binary")
+            .and_then(JsonValue::as_str)
+            .ok_or("Missing pinned engine CLI in base engine configuration")?,
+    );
+    let endpoint = base_engine
+        .get("endpoint")
+        .and_then(JsonValue::as_str)
+        .ok_or("Missing engine endpoint in base engine configuration")?;
+
+    let profile = sky::container_engine::provision(
+        kind,
+        &binary,
+        endpoint,
+        image,
+        opts.flag("pull-image"),
+    )?;
+    inspect_image_architecture(
+        sky::container_engine::Engine::load(&profile)?.command(),
+        image,
+    )?;
+    let mut doc = util::parse_json(&profile.to_string())?;
+    util::set_field(&mut doc, "project", s(project_str));
+    let image_id = doc
+        .get("image_id")
+        .and_then(JsonValue::as_str)
+        .ok_or("Provisioned OCI profile is missing image_id")?
+        .to_string();
+
+    let projects_dir = base_canonical.join(engine::PROJECT_PROFILES_DIR);
+    util::ensure_dir(&projects_dir, 0o700)?;
+    let target = engine::project_profile_path(&base_canonical, &project)?;
+    let mut bytes = sky::json::stringify(&doc).into_bytes();
+    bytes.push(b'\n');
+    let staged = target.with_extension(format!("json.sky-stage-{}", super::unique_id()));
+    util::write_new(&staged, &bytes, 0o600)?;
+    if let Err(err) = util::atomic_rename(&staged, &target) {
+        let _ = std::fs::remove_file(&staged);
+        return Err(err);
+    }
+
+    Ok(obj(vec![
+        ("ok", JsonValue::Bool(true)),
+        ("version", s(VERSION)),
+        ("project", s(project_str)),
+        ("engine", s(kind)),
+        ("image_id", s(image_id)),
+        ("profile", s(target.display().to_string())),
+    ]))
 }
 
 fn setup_with_catalog(
@@ -797,6 +920,7 @@ fn probe_model(base: &Path, config: &ConfigFile) -> Result<(), String> {
 pub(super) fn check_isolation(
     base: &Path,
     engine: &str,
+    oci_profile: &Path,
     cancel: &AtomicBool,
     deadline: sky::model_client::Deadline,
 ) -> Result<(), String> {
@@ -833,7 +957,7 @@ pub(super) fn check_isolation(
                 &paths,
                 cancel,
                 deadline,
-                &base.join("runtime/engine.json"),
+                oci_profile,
             )?;
             if result.exit_code != Some(0)
                 || result.stdout != "sky"
@@ -856,6 +980,19 @@ pub fn doctor(base: &Path, opts: &Opts) -> Result<(JsonValue, i32), String> {
     let config = load(base)?;
     let availability = engine::detect();
     let installed = engine::installed(base);
+    let project = match opts.one("project") {
+        Some(value) => Some(
+            std::fs::canonicalize(value)
+                .map_err(|e| format!("--project does not resolve: {e}"))?,
+        ),
+        None => None,
+    };
+    let oci_profile = match &project {
+        Some(proj) => engine::resolve_oci_profile(base, proj)?,
+        None => base.join("runtime/engine.json"),
+    };
+    let resolved_image = engine::profile_image_id(&oci_profile);
+    let project_images = engine::project_bindings(base)?;
     let controller = config.provider_name == "controller";
     let agent = config.provider_name == "antigravity";
     let key_available = if controller || agent {
@@ -874,6 +1011,7 @@ pub fn doctor(base: &Path, opts: &Opts) -> Result<(JsonValue, i32), String> {
         ("version", s(VERSION)),
         ("native_core", s("sky-rs")),
         ("engine", opt_s(installed.as_deref())),
+        ("image_id", opt_s(resolved_image.as_deref())),
         ("native_sandbox", JsonValue::Bool(availability.native_macos)),
         (
             "container_required",
@@ -901,11 +1039,22 @@ pub fn doctor(base: &Path, opts: &Opts) -> Result<(JsonValue, i32), String> {
         ("model_probe_attempts", n(0)),
         ("container_cleanup_verified", JsonValue::Null),
     ]);
+    if let Some(proj) = &project {
+        util::set_field(&mut out, "project", s(proj.display().to_string()));
+    }
+    if !project_images.is_empty() {
+        let rows = project_images
+            .into_iter()
+            .map(|(proj, image_id)| obj(vec![("project", s(proj)), ("image_id", s(image_id))]))
+            .collect();
+        util::set_field(&mut out, "project_images", JsonValue::Array(rows));
+    }
     let mut ok = report_run_disk(&mut out, util::available_space(base).ok());
     let selected = installed.as_deref().unwrap_or("");
     if let Err(error) = check_isolation(
         base,
         selected,
+        &oci_profile,
         &AtomicBool::new(false),
         sky::model_client::Deadline::Unlimited,
     ) {
@@ -1200,6 +1349,21 @@ mod tests {
             "amd64"
         };
         assert_eq!(expected_image_architecture(), expected);
+    }
+
+    #[test]
+    fn setup_project_rejects_base_flags_and_missing_image() {
+        let mut opts = Opts::default();
+        opts.values.insert("project".into(), vec!["/tmp".into()]);
+        opts.values.insert("model".into(), vec!["m".into()]);
+        opts.values.insert("image".into(), vec!["img".into()]);
+        let err = setup(Path::new("/definitely/not/a/sky/install"), &opts).unwrap_err();
+        assert!(err.contains("Project image binding only accepts"));
+
+        let mut opts = Opts::default();
+        opts.values.insert("project".into(), vec!["/tmp".into()]);
+        let err = setup(Path::new("/definitely/not/a/sky/install"), &opts).unwrap_err();
+        assert!(err.contains("requires --image"));
     }
 }
 

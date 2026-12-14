@@ -53,6 +53,8 @@ struct Plan {
     base: PathBuf,
     project: PathBuf,
     engine: Engine,
+    oci_profile: PathBuf,
+    check_image: Option<String>,
     config: config::ConfigFile,
     commands: Vec<Vec<String>>,
     selection: Selection,
@@ -119,6 +121,7 @@ pub fn run(base: &Path, opts: &Opts) -> Result<(JsonValue, i32), String> {
                 &active.trace,
                 &active.plan.config,
                 active.check_backend,
+                active.plan.check_image.as_deref(),
                 started,
                 &error,
                 opts.flag("stdio"),
@@ -156,19 +159,19 @@ impl<'a> Run<'a> {
             "sky: using model {} (provider: {}, source: {})",
             config.model, config.provider_name, config.model_source
         ));
-        run_event(
-            &trace,
-            "run_start",
-            vec![
-                ("version", s(VERSION)),
-                ("check_backend", s(check_backend)),
-                ("apply_requested", JsonValue::Bool(opts.flag("apply"))),
-                ("checks", n(commands.len() as u64)),
-                ("model", s(&config.model)),
-                ("model_provider", s(&config.provider_name)),
-                ("model_source", s(config.model_source)),
-            ],
-        );
+        let mut start_fields = vec![
+            ("version", s(VERSION)),
+            ("check_backend", s(check_backend)),
+            ("apply_requested", JsonValue::Bool(opts.flag("apply"))),
+            ("checks", n(commands.len() as u64)),
+            ("model", s(&config.model)),
+            ("model_provider", s(&config.provider_name)),
+            ("model_source", s(config.model_source)),
+        ];
+        if let Some(image_id) = &plan.check_image {
+            start_fields.push(("check_image", s(image_id)));
+        }
+        run_event(&trace, "run_start", start_fields);
         let cancel_path = opts
             .one("cancel-file")
             .map(PathBuf::from)

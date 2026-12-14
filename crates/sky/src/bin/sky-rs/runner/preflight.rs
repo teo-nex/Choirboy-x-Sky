@@ -59,7 +59,13 @@ impl Run<'_> {
             cancel_path,
             ..
         } = self;
-        let Plan { base, config, .. } = &self.plan;
+        let Plan {
+            base,
+            config,
+            oci_profile,
+            check_image,
+            ..
+        } = &self.plan;
         let engine = self.plan.engine;
         let (started, check_backend, run_deadline) =
             (self.started, self.check_backend, self.deadline());
@@ -84,6 +90,7 @@ impl Run<'_> {
                         return config::check_isolation(
                             base,
                             "native_macos",
+                            oci_profile,
                             cancel,
                             sky::model_client::Deadline::At(run_deadline),
                         )
@@ -94,7 +101,7 @@ impl Run<'_> {
                         &paths,
                         cancel,
                         sky::model_client::Deadline::At(run_deadline),
-                        &base.join("runtime/engine.json"),
+                        oci_profile,
                     )
                 });
             phase_done(
@@ -107,8 +114,14 @@ impl Run<'_> {
                 Ok(None) => None,
                 Ok(Some(row)) => {
                     let code = sky::checks::CHECK_EXECUTABLE_MISSING;
-                    let mut result =
-                        terminal_failure_result(run, config, check_backend, started, code);
+                    let mut result = terminal_failure_result(
+                        run,
+                        config,
+                        check_backend,
+                        check_image.as_deref(),
+                        started,
+                        code,
+                    );
                     util::set_field(&mut result, "check_id", s(&row.id));
                     util::set_field(&mut result, "executable", s(&row.argv[0]));
                     util::set_field(&mut result, "next_step", s(MISSING_TOOL_HINT));
@@ -132,8 +145,14 @@ impl Run<'_> {
                         "CHECK_TIMEOUT" => ("CHECK_TIMEOUT", "TIMEOUT", 1),
                         _ => ("CHECK_BACKEND_FAILED", "FAILED", 1),
                     };
-                    let mut result =
-                        terminal_failure_result(run, config, check_backend, started, code);
+                    let mut result = terminal_failure_result(
+                        run,
+                        config,
+                        check_backend,
+                        check_image.as_deref(),
+                        started,
+                        code,
+                    );
                     util::set_field(&mut result, "status", s(status));
                     if code == "CHECK_BACKEND_FAILED" {
                         util::set_field(&mut result, "error", s(reason));

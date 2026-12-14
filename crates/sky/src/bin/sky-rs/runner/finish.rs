@@ -68,6 +68,7 @@ pub(super) fn terminal_failure_result(
     run: &Path,
     config: &config::ConfigFile,
     check_backend: &str,
+    check_image: Option<&str>,
     started: Instant,
     error: &str,
 ) -> JsonValue {
@@ -98,6 +99,9 @@ pub(super) fn terminal_failure_result(
         ("usage", usage),
         ("status", s("FAILED")),
     ]);
+    if let Some(image_id) = check_image {
+        util::set_field(&mut result, "check_image", s(image_id));
+    }
     if let Some(code) = terminal_error_code(error) {
         util::set_field(&mut result, "error_code", s(code));
     }
@@ -109,11 +113,12 @@ pub(super) fn write_terminal_failure(
     trace: &Path,
     config: &config::ConfigFile,
     check_backend: &str,
+    check_image: Option<&str>,
     started: Instant,
     error: &str,
     stdio: bool,
 ) -> Result<(), String> {
-    let result = terminal_failure_result(run, config, check_backend, started, error);
+    let result = terminal_failure_result(run, config, check_backend, check_image, started, error);
     let written = persist_terminal_failure(run, trace, &result);
     if stdio {
         // Preserve the original failure and the outcome of persisting it even if the relay left.
@@ -300,6 +305,9 @@ impl Run<'_> {
         ]);
         if let Some(agent) = external {
             util::set_field(&mut result, "external_agent", agent.json());
+        }
+        if let Some(image_id) = &self.plan.check_image {
+            util::set_field(&mut result, "check_image", s(image_id));
         }
         if let Some((_, text)) = handoff {
             util::set_field(&mut result, "handoff_text", s(text));

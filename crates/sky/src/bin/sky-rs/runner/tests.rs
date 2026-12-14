@@ -259,6 +259,7 @@ fn terminal_failure_writes_result_and_run_done() {
         &trace,
         &config,
         "host",
+        None,
         Instant::now(),
         "PARENT_FEEDBACK_INTEGRITY",
         false,

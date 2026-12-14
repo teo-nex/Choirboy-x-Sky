@@ -254,6 +254,7 @@ pub(super) fn terminal_result(
         [
             "model",
             "model_source",
+            "check_image",
             "run_id",
             "final",
             "worker_telemetry",
