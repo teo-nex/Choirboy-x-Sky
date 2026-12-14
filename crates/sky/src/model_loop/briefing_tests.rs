@@ -335,6 +335,8 @@ fn citation_guidance_is_scoped_to_sourced_json_deliverables() {
     assert_eq!(instructions(&task), 1);
     task.requirements[0].text = "Update the dependency sources and JSON schema.".into();
     assert_eq!(instructions(&task), 0);
+    task.requirements[0].text = "Each sources list must substantiate the conclusion.".into();
+    assert_eq!(instructions(&task), 1);
     task.requirements[0].text = "Include a value and sources for each field.".into();
     assert_eq!(instructions(&task), 1);
 }

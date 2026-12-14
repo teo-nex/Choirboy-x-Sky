@@ -48,6 +48,7 @@ fn needs_evidence_guidance(draft: &crate::sealed::Draft) -> bool {
             "citations",
             "cite ",
             "supporting evidence",
+            "substantiate",
             "substantiating",
             "value and sources",
         ]
