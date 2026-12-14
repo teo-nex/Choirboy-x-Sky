@@ -111,18 +111,13 @@ pub(super) fn terminal_failure_result(
 pub(super) fn write_terminal_failure(
     run: &Path,
     trace: &Path,
-    config: &config::ConfigFile,
-    check_backend: &str,
-    check_image: Option<&str>,
-    started: Instant,
-    error: &str,
+    result: &JsonValue,
     stdio: bool,
 ) -> Result<(), String> {
-    let result = terminal_failure_result(run, config, check_backend, check_image, started, error);
-    let written = persist_terminal_failure(run, trace, &result);
+    let written = persist_terminal_failure(run, trace, result);
     if stdio {
         // Preserve the original failure and the outcome of persisting it even if the relay left.
-        let _ = print_result(&result, true);
+        let _ = print_result(result, true);
     }
     written
 }

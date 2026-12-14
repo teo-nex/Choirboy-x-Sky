@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
 """Fetch one pinned GitHub PR head and write a bounded review diff."""
 import argparse
+from concurrent.futures import Future, TimeoutError as ReadTimeout
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
+from threading import Thread
+from time import monotonic
 import uuid
 
 HARD_MAX_BYTES = 10 * 1024 * 1024
@@ -26,25 +30,40 @@ def git(root, *args, check=True):
 def diff_bytes(root, local_head, fetched_sha, limit):
     command = ["git", "diff", "--no-ext-diff", "--no-textconv", "--binary",
                f"{local_head}...{fetched_sha}"]
-    with open(os.devnull, "wb") as errors:
-        process = subprocess.Popen(command, cwd=root, stdout=subprocess.PIPE, stderr=errors)
+    process = subprocess.Popen(command, cwd=root, stdout=subprocess.PIPE,
+                               stderr=subprocess.DEVNULL, start_new_session=os.name == "posix")
+    # A quiet diff can block on the first read. Bound both the read and exit
+    # with one deadline, without buffering an arbitrary diff via communicate().
+    deadline = monotonic() + COMMAND_TIMEOUT
+    output = Future()
+
+    def read_diff():
         try:
-            data = process.stdout.read(limit + 1)
-            if len(data) > limit:
-                process.stdout.close()
+            with process.stdout as stream:
+                output.set_result(stream.read(limit + 1))
+        except OSError as error:
+            output.set_exception(error)
+
+    try:
+        Thread(target=read_diff, daemon=True).start()
+        data = output.result(timeout=max(0, deadline - monotonic()))
+        if len(data) > limit:
+            raise ValueError(f"diff exceeds the {limit}-byte limit; no file was written")
+        if process.wait(timeout=max(0, deadline - monotonic())):
+            raise RuntimeError("git diff failed")
+        return data
+    except (ReadTimeout, subprocess.TimeoutExpired):
+        raise RuntimeError("git diff failed or timed out") from None
+    finally:
+        if process.poll() is None:
+            try:
+                if os.name == "posix":
+                    os.killpg(process.pid, signal.SIGKILL)
+                else:
+                    process.kill()
+            except (PermissionError, ProcessLookupError):
                 process.kill()
-                process.wait(timeout=COMMAND_TIMEOUT)
-                raise ValueError(f"diff exceeds the {limit}-byte limit; no file was written")
-            process.stdout.close()
-            if process.wait(timeout=COMMAND_TIMEOUT):
-                raise RuntimeError("git diff failed")
-        except subprocess.TimeoutExpired:
-            if process.stdout and not process.stdout.closed:
-                process.stdout.close()
-            process.kill()
             process.wait()
-            raise RuntimeError("git diff failed or timed out") from None
-    return data
 
 
 def prepare(pr_number, expected_sha, output, max_bytes=DEFAULT_MAX_BYTES, root=None):

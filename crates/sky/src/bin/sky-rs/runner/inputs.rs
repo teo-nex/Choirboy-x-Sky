@@ -42,8 +42,7 @@ fn parse_acceptance_check(check: &str) -> Result<Vec<String>, String> {
     if argv == ["git", "diff", "--check"] {
         return Err(
             "git diff --check requires a Git index, which Sky excludes from the check snapshot. \
-             Check the candidate files directly, or use git diff --no-index --check with two \
-             explicitly selected paths."
+             Check candidate files directly with a linter or test command."
                 .into(),
         );
     }
@@ -58,7 +57,8 @@ mod tests {
     fn repository_diff_check_reports_missing_index() {
         let error = parse_acceptance_check("git diff '--check'").unwrap_err();
         assert!(error.contains("Sky excludes from the check snapshot"));
-        assert!(error.contains("git diff --no-index --check"));
+        assert!(error.contains("linter"));
+        assert!(!error.contains("--no-index"));
         assert!(parse_acceptance_check("git diff --no-index --check -- before after").is_ok());
         assert!(parse_acceptance_check("python3 -m py_compile app.py").is_ok());
     }

@@ -116,16 +116,17 @@ pub fn run(base: &Path, opts: &Opts) -> Result<(JsonValue, i32), String> {
             // improves on Python: once run_start exists, a fallible exit still
             // writes the same terminal RESULT.json/run_done shape before the
             // caller receives the error.
-            if let Err(terminal) = write_terminal_failure(
+            let result = terminal_failure_result(
                 &active.run,
-                &active.trace,
                 &active.plan.config,
                 active.check_backend,
                 active.plan.check_image.as_deref(),
                 started,
                 &error,
-                opts.flag("stdio"),
-            ) {
+            );
+            if let Err(terminal) =
+                write_terminal_failure(&active.run, &active.trace, &result, opts.flag("stdio"))
+            {
                 return Err(format!(
                     "{error}; terminal evidence could not be written: {terminal}"
                 ));

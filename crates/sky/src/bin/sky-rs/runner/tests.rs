@@ -254,17 +254,15 @@ fn terminal_failure_writes_result_and_run_done() {
         )
         .unwrap();
 
-    write_terminal_failure(
+    let result = terminal_failure_result(
         &run,
-        &trace,
         &config,
         "host",
         None,
         Instant::now(),
         "PARENT_FEEDBACK_INTEGRITY",
-        false,
-    )
-    .unwrap();
+    );
+    write_terminal_failure(&run, &trace, &result, false).unwrap();
 
     let result = util::read_json(&run.join("RESULT.json"), 8192).unwrap();
     assert_eq!(result.get("ok"), Some(&JsonValue::Bool(false)));

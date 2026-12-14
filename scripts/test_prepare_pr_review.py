@@ -3,6 +3,8 @@ import importlib.util
 from pathlib import Path
 import shutil
 import subprocess
+import sys
+import time
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -15,6 +17,21 @@ SHA = "a" * 40
 
 
 class PrepareTests(unittest.TestCase):
+    def test_silent_diff_times_out_during_read(self):
+        popen = subprocess.Popen
+        children = []
+
+        def stall(_command, **kwargs):
+            children.append(popen([sys.executable, "-c", "import time; time.sleep(5)"], **kwargs))
+            return children[-1]
+
+        start = time.monotonic()
+        with patch.object(review, "COMMAND_TIMEOUT", 0.15), patch.object(subprocess, "Popen", stall):
+            with self.assertRaisesRegex(RuntimeError, "timed out"):
+                review.diff_bytes(Path.cwd(), SHA, SHA, 100)
+        self.assertLess(time.monotonic() - start, 3)
+        self.assertIsNotNone(children[0].returncode)
+
     def fake_git(self, directory, calls, *, fetched=SHA, dirty=b"", merge=0):
         def run(root, *args, check=True):
             calls.append(args)
