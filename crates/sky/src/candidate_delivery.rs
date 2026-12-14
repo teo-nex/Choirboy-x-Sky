@@ -19,10 +19,24 @@ use crate::sha256;
 pub const MAX_FILE: u64 = 4 * 1024 * 1024;
 pub const MAX_TOTAL: u64 = 32 * 1024 * 1024;
 pub const MAX_FILES: usize = 2048;
+pub const NEW_OUTPUT_MODE: u32 = 0o644;
+
+/// In scoped mode an input anywhere below an existing directory witnesses
+/// that directory for create. Both launchers must use the same path rules.
+pub fn input_directories<'a>(
+    project: &Path,
+    files: impl Iterator<Item = &'a String>,
+) -> BTreeSet<std::path::PathBuf> {
+    files
+        .flat_map(|name| Path::new(name).ancestors().skip(1))
+        .map(|dir| project.join(dir))
+        .collect()
+}
 
 pub struct Receipt {
     pub revision: String,
     pub files: BTreeMap<String, String>,
+    modes: Option<BTreeMap<String, u32>>,
     directories: BTreeSet<String>,
     pub sha256: String,
 }
@@ -61,7 +75,30 @@ pub fn load(state: &Path) -> Result<Receipt, String> {
             return Err("Duplicate candidate directory".into());
         }
     }
+    let modes = match (value.get("receipt_version"), value.get("modes")) {
+        (None, None) => None, // v1 only attested bytes and directory membership.
+        (Some(version), Some(modes)) if version.as_u64() == Some(2) => {
+            let rows = modes.as_object().ok_or("Invalid candidate modes")?;
+            let mut verified = BTreeMap::new();
+            for (name, value) in rows {
+                let mode = value
+                    .as_u64()
+                    .filter(|v| *v <= 0o7777)
+                    .ok_or("Invalid candidate file mode")?;
+                if !files.contains_key(name) || verified.insert(name.clone(), mode as u32).is_some()
+                {
+                    return Err("Unexpected candidate mode entry".into());
+                }
+            }
+            if verified.len() != files.len() {
+                return Err("Missing candidate mode".into());
+            }
+            Some(verified)
+        }
+        _ => return Err("Unsupported candidate receipt format".into()),
+    };
     Ok(Receipt {
+        modes,
         revision: field(&value, "revision")?.into(),
         sha256: sha256::hex(text.as_bytes()),
         files,
@@ -106,7 +143,7 @@ impl<'a> ScanState<'a> {
     }
 
     fn record_file(&mut self, name: String, snap: FileSnapshot) -> Result<(), String> {
-        if self.receipt.files.get(&name) != Some(&snap.sha256) {
+        if !self.receipt.matches(&name, &snap) {
             return Err(format!("Candidate differs from verified revision: {name}"));
         }
         self.total = self
@@ -128,10 +165,8 @@ impl<'a> ScanState<'a> {
         if !self.remaining_files.is_empty() || !self.remaining_dirs.is_empty() {
             return Err("Candidate files or directories are missing".into());
         }
-        // The receipt format is hash-only because that is what beta/sky.py
-        // consumes. Compensate at the delivery boundary by proving that the
-        // complete snapshots, including mode and inode identity, remained
-        // stable while the exact tree was validated.
+        // For both receipt versions require full snapshots, including inode
+        // identity, to remain stable throughout the delivery scan.
         let entries: Vec<(&String, &FileSnapshot)> = self.scanned.iter().collect();
         if entries.len() < 16 {
             for (name, held) in entries {
@@ -360,7 +395,7 @@ fn read_candidate_files(
                             return Err(e);
                         }
                     };
-                    if receipt.files.get(name) != Some(&snap.sha256) {
+                    if !receipt.matches(name, &snap) {
                         aborted_ref.store(true, Ordering::Relaxed);
                         return Err(format!("Candidate differs from verified revision: {name}"));
                     }
@@ -486,6 +521,14 @@ fn scan_candidate_tree(root: &Root, state: &mut ScanState) -> Result<(), String>
 }
 
 impl Receipt {
+    fn matches(&self, name: &str, snap: &FileSnapshot) -> bool {
+        self.files.get(name) == Some(&snap.sha256)
+            && self
+                .modes
+                .as_ref()
+                .is_none_or(|m| m.get(name) == Some(&snap.mode))
+    }
+
     /// Validate every entry but hold bytes only for destinations that may be applied.
     pub fn capture(
         &self,
@@ -625,6 +668,7 @@ mod tests {
         std::fs::write(workspace.join("sub/ok.txt"), b"ok").unwrap();
         let hash = sha256::hex(b"ok");
         let make_receipt = || Receipt {
+            modes: None,
             revision: "r".into(),
             files: BTreeMap::from([("sub/ok.txt".to_string(), hash.clone())]),
             directories: BTreeSet::from(["sub".to_string()]),
@@ -658,6 +702,7 @@ mod tests {
         std::fs::write(base.join("read.txt"), b"read").unwrap();
         std::fs::write(base.join("write.txt"), b"write").unwrap();
         let receipt = Receipt {
+            modes: None,
             revision: "r".into(),
             files: BTreeMap::from([
                 ("read.txt".into(), sha256::hex(b"read")),
@@ -713,6 +758,7 @@ mod tests {
             }
         }
         let receipt = Receipt {
+            modes: None,
             revision: "r".into(),
             files,
             directories,
@@ -763,6 +809,7 @@ mod tests {
         }
         std::fs::write(workspace.join("f10.txt"), b"tampered").unwrap();
         let bad_hash_receipt = Receipt {
+            modes: None,
             revision: "r".into(),
             files,
             directories: BTreeSet::new(),
@@ -789,6 +836,7 @@ mod tests {
             big_writable.push(name);
         }
         let big_receipt = Receipt {
+            modes: None,
             revision: "r".into(),
             files: big_files,
             directories: BTreeSet::new(),

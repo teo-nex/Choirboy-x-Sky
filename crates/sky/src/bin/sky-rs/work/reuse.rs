@@ -278,6 +278,20 @@ fn checked_report(
         )
     }
     .ok()??;
+    match (receipt.get("receipt_version"), receipt.get("modes")) {
+        (None, None) => (),
+        (Some(version), Some(modes)) if version.as_u64()? == 2 => {
+            let expected = if applied {
+                sky::candidate_delivery::NEW_OUTPUT_MODE as u64
+            } else {
+                modes.get(name)?.as_u64()?
+            };
+            if expected != file.mode as u64 {
+                return None;
+            }
+        }
+        _ => return None,
+    }
     if file.sha256 != get_str(files, name)? {
         return None;
     }

@@ -217,10 +217,7 @@ fn validate_job_scope(
         .map(|name| crate::contract::security_name_fold(name))
         .collect();
     let input_dirs: BTreeSet<PathBuf> = if scoped {
-        files
-            .keys()
-            .filter_map(|name| Path::new(name).parent().map(|p| project.join(p)))
-            .collect()
+        crate::candidate_delivery::input_directories(project, files.keys())
     } else {
         BTreeSet::new()
     };

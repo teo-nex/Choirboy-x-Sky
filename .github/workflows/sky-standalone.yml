@@ -28,6 +28,12 @@ jobs:
         run: cargo fmt --manifest-path crates/sky/Cargo.toml --all -- --check
       - name: Test standalone library and CLI
         run: cargo test --locked --manifest-path crates/sky/Cargo.toml --features standalone-client --lib --bin sky --bin sky-rs --no-fail-fast
+      - name: Test standalone MCP and native apply receipts
+        if: matrix.platform == 'macos-arm64'
+        shell: bash
+        run: |
+          cargo test --locked --manifest-path crates/sky/Cargo.toml --features standalone-client --test standalone_mcp
+          python3 -B crates/sky/tests/launcher_apply_cli.py --binary crates/sky/target/debug/sky-rs
       - name: Test Docker execution, timeouts and cleanup
         if: matrix.platform == 'linux-x86_64'
         shell: bash

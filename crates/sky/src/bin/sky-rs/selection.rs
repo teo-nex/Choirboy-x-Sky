@@ -181,7 +181,9 @@ impl Selection {
             let current = root
                 .read(name, MAX_FILE as usize)?
                 .ok_or_else(|| format!("Created file disappeared during apply: {name}"))?;
-            if current.sha256 != candidate.sha256 || current.mode != 0o644 {
+            if current.sha256 != candidate.sha256
+                || current.mode != sky::candidate_delivery::NEW_OUTPUT_MODE
+            {
                 return Err(format!(
                     "Created file changed during apply; refusing success: {name}"
                 ));
@@ -462,12 +464,7 @@ pub fn validate_scope(
         .map(|name| launcher_security_name_fold(name))
         .collect();
     let input_dirs: BTreeSet<PathBuf> = if scoped {
-        selection
-            .files
-            .keys()
-            .flat_map(|name| Path::new(name).ancestors().skip(1))
-            .map(|dir| project.join(dir))
-            .collect()
+        sky::candidate_delivery::input_directories(project, selection.files.keys())
     } else {
         BTreeSet::new()
     };

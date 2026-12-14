@@ -87,6 +87,7 @@ fn copy_check_tree_isolates_cow_writes() {
     )
     .unwrap();
     fs::write(master.join("plain.txt"), b"plain").unwrap();
+    fs::set_permissions(master.join("plain.txt"), fs::Permissions::from_mode(0o644)).unwrap();
     fs::write(master.join("empty.bin"), b"").unwrap();
 
     let copy = base.join("copy");
@@ -101,7 +102,11 @@ fn copy_check_tree_isolates_cow_writes() {
             .permissions()
             .mode()
             & 0o777,
-        0o700
+        if cfg!(feature = "standalone-client") {
+            0o751
+        } else {
+            0o700
+        }
     );
     assert_eq!(
         fs::metadata(copy.join("plain.txt"))
@@ -109,7 +114,11 @@ fn copy_check_tree_isolates_cow_writes() {
             .permissions()
             .mode()
             & 0o777,
-        0o600
+        if cfg!(feature = "standalone-client") {
+            0o644
+        } else {
+            0o600
+        }
     );
 
     let replacement = vec![b'x'; original.len()];

@@ -163,6 +163,125 @@ fn parsed_receipt((result, line): (JsonValue, String)) -> JsonValue {
 }
 
 #[test]
+#[cfg(target_os = "macos")]
+fn submitted_job_with_nested_input_survives_eof_after_ack() {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = Project(
+        std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("sky-submit-{nonce}-{}", std::process::id())),
+    );
+    let project = root.0.join("project");
+    let base = root.0.join("install");
+    fs::create_dir_all(project.join("docs/nested")).unwrap();
+    fs::write(project.join("docs/nested/spec.md"), "Write OK").unwrap();
+    install(&base);
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    cli(
+        &base,
+        "setup",
+        &[
+            "--model",
+            "fixture",
+            "--base-url",
+            &url,
+            "--engine",
+            "native",
+        ],
+    );
+    let reg = cli(
+        &base,
+        "agent-init",
+        &[
+            "--project",
+            project.to_str().unwrap(),
+            "--engine",
+            "native",
+            "--scoped",
+            "--check-input",
+            "docs/nested/spec.md",
+            "--create",
+            "answer.md",
+            "--check",
+            CHECK,
+        ],
+    );
+    let connection = cli(
+        &base,
+        "connect",
+        &[
+            "--policy",
+            reg.get("policy").unwrap().as_str().unwrap(),
+            "--policy-sha256",
+            reg.get("policy_sha256").unwrap().as_str().unwrap(),
+        ],
+    );
+    let entry = connection.get("mcp").unwrap();
+    let mut child = Command::new(entry.get("command").unwrap().as_str().unwrap())
+        .args(
+            entry
+                .get("args")
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|arg| arg.as_str().unwrap()),
+        )
+        .env("SKY_API_KEY", "synthetic-fixture-token")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
+    writeln!(
+        input,
+        r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{}}}}"#
+    )
+    .unwrap();
+    output.next().unwrap().unwrap();
+    writeln!(input, r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"sky_submit","arguments":{{"request_id":"detach","task":"Write OK to answer.md"}}}}}}"#).unwrap();
+    let ack = output.next().unwrap().unwrap();
+    drop(input);
+    let reply = json::parse(&ack).unwrap();
+    let submitted = parsed_receipt((reply.get("result").unwrap().clone(), ack));
+    assert_eq!(
+        submitted.get("state").and_then(JsonValue::as_str),
+        Some("RUNNING")
+    );
+    // The provider cannot reply until after the client disconnects.
+    let model = thread::spawn(move || {
+        for turn in 0..2 {
+            answer_turn(listener.accept().unwrap().0, turn);
+        }
+    });
+    let started = Instant::now();
+    loop {
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "job failed to finish after EOF"
+        );
+        let status = parsed_receipt(fixed_call(
+            entry,
+            "sky_status",
+            r#"{"request_id":"detach"}"#,
+        ));
+        match status.get("state").and_then(JsonValue::as_str) {
+            Some("SUCCEEDED") => break,
+            Some("RUNNING") => thread::sleep(Duration::from_millis(75)),
+            _ => panic!("unexpected terminal status: {status:?}"),
+        }
+    }
+    assert!(child.wait().unwrap().success());
+    model.join().unwrap();
+}
+
+#[test]
 fn registered_worker_verifies_a_candidate_and_rejects_changed_pins() {
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -355,6 +474,19 @@ fn registered_worker_verifies_a_candidate_and_rejects_changed_pins() {
                 .and_then(JsonValue::as_bool),
             Some(true)
         );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let file = candidate.join("answer.md");
+        let before = fs::metadata(&file).unwrap().permissions();
+        fs::set_permissions(&file, fs::Permissions::from_mode(before.mode() ^ 0o100)).unwrap();
+        let changed = parsed_receipt(fixed_call(entry, "sky_result", r#"{"request_id":"first"}"#));
+        assert_eq!(
+            changed.get("state").and_then(JsonValue::as_str),
+            Some("FAILED")
+        );
+        fs::set_permissions(&file, before).unwrap();
     }
     fs::write(candidate.join("answer.md"), "changed after verification").unwrap();
     let failed = parsed_receipt(fixed_call(entry, "sky_run", same_task));

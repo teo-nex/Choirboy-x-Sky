@@ -5,25 +5,26 @@
 //! Linux ABI and descriptor-relative, no-symlink absolute path opening.
 //! No Linux O_NOFOLLOW_ANY equivalent is assumed: every ancestor is opened
 //! independently with O_DIRECTORY | O_NOFOLLOW, from a pinned `/` descriptor.
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 compile_error!(
-    "The v351 Linux ABI backend is qualified only for x86_64; other Linux architectures require explicit ABI validation."
+    "The v351 Linux ABI backend is qualified only for x86_64 and aarch64; other Linux architectures require explicit ABI validation."
 );
 
+use rustix::fs::{OFlags, RenameFlags, renameat_with};
 use std::ffi::{CStr, CString, c_char, c_int};
 use std::fs::File;
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
+use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, IntoRawFd};
 use std::path::{Component, Path};
 
-pub(crate) const O_RDONLY: c_int = 0;
-pub(crate) const O_RDWR: c_int = 2;
-pub(crate) const O_NONBLOCK: c_int = 0o4000;
-pub(crate) const O_CREAT: c_int = 0o100;
-pub(crate) const O_EXCL: c_int = 0o200;
-pub(crate) const O_DIRECTORY: c_int = 0o200000;
-pub(crate) const O_NOFOLLOW: c_int = 0o400000;
-pub(crate) const O_CLOEXEC: c_int = 0o2000000;
+pub(crate) const O_RDONLY: c_int = OFlags::RDONLY.bits() as c_int;
+pub(crate) const O_RDWR: c_int = OFlags::RDWR.bits() as c_int;
+pub(crate) const O_NONBLOCK: c_int = OFlags::NONBLOCK.bits() as c_int;
+pub(crate) const O_CREAT: c_int = OFlags::CREATE.bits() as c_int;
+pub(crate) const O_EXCL: c_int = OFlags::EXCL.bits() as c_int;
+pub(crate) const O_DIRECTORY: c_int = OFlags::DIRECTORY.bits() as c_int;
+pub(crate) const O_NOFOLLOW: c_int = OFlags::NOFOLLOW.bits() as c_int;
+pub(crate) const O_CLOEXEC: c_int = OFlags::CLOEXEC.bits() as c_int;
 pub(crate) const ENOENT: i32 = 2;
 pub(crate) const RENAME_EXCL: c_int = 4;
 pub(crate) const RENAME_EXCL4: c_int = 4;

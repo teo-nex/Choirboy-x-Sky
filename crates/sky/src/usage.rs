@@ -7,6 +7,7 @@ pub struct Counts {
     pub input: Option<u64>,
     pub output: Option<u64>,
     pub cached: Option<u64>,
+    pub inconsistent_cache: bool,
     pub uncached: Option<u64>,
     pub writes: Option<u64>,
     pub writes_30m: Option<u64>,
@@ -41,6 +42,10 @@ impl Counts {
         .or_else(|| count("prompt_cache_hit_tokens"))
         .or_else(|| count("cached_input_tokens"))
         .or_else(|| count("cached_tokens"));
+        // These aliases report cache hits included in the prompt total.
+        // Separate cache reads (e.g. cache_read_input_tokens) are not aliases.
+        let inconsistent_cache = cached.zip(input).is_some_and(|(hits, total)| hits > total);
+        let cached = cached.filter(|_| !inconsistent_cache);
         let writes_by_ttl = |key| {
             ["input_tokens_details", "prompt_tokens_details"]
                 .iter()
@@ -62,6 +67,7 @@ impl Counts {
             writes_30m: writes_by_ttl("ttl_30m_tokens").or_else(|| count("cache_write_30m_tokens")),
             writes_12h: writes_by_ttl("ttl_12h_tokens").or_else(|| count("cache_write_12h_tokens")),
             cached,
+            inconsistent_cache,
             output: count("completion_tokens").or_else(|| count("output_tokens")),
             uncached: count("prompt_cache_miss_tokens")
                 .or_else(|| input.zip(cached).and_then(|(i, c)| i.checked_sub(c))),

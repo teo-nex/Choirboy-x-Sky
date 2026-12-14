@@ -284,12 +284,14 @@ pub(super) fn worker_usage(response: &JsonValue, observed_attempts: u64) -> Json
     let mut counts = [0u64; 7];
     let mut estimated = 0u64;
     let mut reported = 0u64;
+    let mut inconsistent_cache = 0u64;
     if let Some(turns) = turns {
         for turn in turns {
             let Some(usage) = turn.get("usage") else {
                 continue;
             };
             let normalized = sky::usage::Counts::from_provider(usage);
+            inconsistent_cache += u64::from(normalized.inconsistent_cache);
             match normalized.evidence() {
                 "estimated" => estimated += 1,
                 "reported" => reported += 1,
@@ -365,6 +367,13 @@ pub(super) fn worker_usage(response: &JsonValue, observed_attempts: u64) -> Json
             ),
         ),
     ]);
+    if inconsistent_cache > 0 {
+        util::set_field(
+            &mut result,
+            "inconsistent_cache_attempts",
+            n(inconsistent_cache),
+        );
+    }
     for (index, key) in names.iter().enumerate() {
         util::set_field(
             &mut result,

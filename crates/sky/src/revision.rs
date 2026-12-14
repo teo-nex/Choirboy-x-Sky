@@ -88,11 +88,7 @@ impl SecureRootDescriptor {
         }
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
-            const O_DIRECTORY: i32 = if cfg!(target_os = "linux") {
-                0o200000
-            } else {
-                0x0010_0000
-            };
+            const O_DIRECTORY: i32 = rustix::fs::OFlags::DIRECTORY.bits() as i32;
             const O_NONBLOCK: i32 = if cfg!(target_os = "linux") { 0o4000 } else { 4 };
 
             let file = secure_open(project, O_DIRECTORY | O_NONBLOCK).map_err(|e| {

@@ -86,6 +86,7 @@ pub struct Session {
     pub(crate) gate: Gate,
     pub(crate) fresh_reads: BTreeMap<String, String>,
     pub(crate) backups: crate::backups::Backups,
+    pub(crate) new_file_mode: u32,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -172,6 +173,7 @@ impl Session {
             gate,
             fresh_reads: BTreeMap::new(),
             backups: crate::backups::Backups::new(),
+            new_file_mode: 0o600,
         })
     }
 
