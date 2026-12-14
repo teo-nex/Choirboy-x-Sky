@@ -319,7 +319,9 @@ mod tests {
         let home = std::path::PathBuf::from(std::env::var_os("SKY_TEST_OCI_PIPE_HOME").unwrap());
         match mode.as_str() {
             "inherit" => {
-                let _child = fixture("hold", &home).spawn().unwrap();
+                // This fixture must exit before its descendant closes the inherited pipes.
+                // The test releases the descendant by removing home after capture expires.
+                drop(fixture("hold", &home).spawn().unwrap());
                 println!("capture stdout");
                 eprintln!("capture stderr");
             }

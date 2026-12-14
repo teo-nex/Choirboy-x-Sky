@@ -49,21 +49,6 @@ fn parse_acceptance_check(check: &str) -> Result<Vec<String>, String> {
     Ok(argv)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::parse_acceptance_check;
-
-    #[test]
-    fn repository_diff_check_reports_missing_index() {
-        let error = parse_acceptance_check("git diff '--check'").unwrap_err();
-        assert!(error.contains("Sky excludes from the check snapshot"));
-        assert!(error.contains("linter"));
-        assert!(!error.contains("--no-index"));
-        assert!(parse_acceptance_check("git diff --no-index --check -- before after").is_ok());
-        assert!(parse_acceptance_check("python3 -m py_compile app.py").is_ok());
-    }
-}
-
 /// Expand only input-selection options from the exact policy admitted by the parent.
 pub(crate) fn expand_mcp_inputs(opts: &mut Opts) -> Result<(), String> {
     let (path, sha) = match (
@@ -355,5 +340,20 @@ impl Plan {
             timeout,
             max_context_bytes,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_acceptance_check;
+
+    #[test]
+    fn repository_diff_check_reports_missing_index() {
+        let error = parse_acceptance_check("git diff '--check'").unwrap_err();
+        assert!(error.contains("Sky excludes from the check snapshot"));
+        assert!(error.contains("linter"));
+        assert!(!error.contains("--no-index"));
+        assert!(parse_acceptance_check("git diff --no-index --check -- before after").is_ok());
+        assert!(parse_acceptance_check("python3 -m py_compile app.py").is_ok());
     }
 }

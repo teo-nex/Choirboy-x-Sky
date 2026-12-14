@@ -55,7 +55,7 @@ pub(super) fn make_read_batch_turn(
     for c in 0..calls_per_turn {
         let seq = turn_idx * calls_per_turn + c;
         let (page_seed, path, start, sha) =
-            if repeat_every > 0 && seq > 0 && seq % repeat_every == 0 {
+            if repeat_every > 0 && seq > 0 && seq.is_multiple_of(repeat_every) {
                 let prev = seq - repeat_every;
                 (
                     prev,
