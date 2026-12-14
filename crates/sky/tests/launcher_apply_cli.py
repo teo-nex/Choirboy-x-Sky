@@ -16,7 +16,7 @@ class Model(BaseHTTPRequestHandler):
 
     def next_call(self, request, tools, turn):
         if turn == 0:
-            if self.server.block_result:
+            if getattr(self.server, "block_result", False):
                 run = max((self.server.base / "runs").glob("run-*"), key=lambda p: p.stat().st_mtime_ns)
                 (run / "RESULT.json").mkdir()
             name = "code_write" if "code_write" in tools else "write"
