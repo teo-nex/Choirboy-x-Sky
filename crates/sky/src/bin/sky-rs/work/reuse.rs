@@ -167,7 +167,7 @@ impl Request {
             Some(model) => config.with_model(model)?,
             None => config,
         };
-        let engine = engine::resolve(opts.one("engine"), engine::installed(base).as_deref())?;
+        let engine = engine::for_provider(base, opts.one("engine"), &config.provider_name)?;
         let mut names = super::input_names(project)?;
         names.push("TASK.md".into());
         let inputs = selection::select_with(project, Some(&names), false, &[])?;

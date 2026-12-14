@@ -1061,7 +1061,10 @@ pub fn doctor(base: &Path, opts: &Opts) -> Result<(JsonValue, i32), String> {
     }
     let mut ok = report_run_disk(&mut out, util::available_space(base).ok());
     let selected = installed.as_deref().unwrap_or("");
-    if let Err(error) = check_isolation(
+    if cfg!(windows) && agent && selected == "host" {
+        // No interpreter or external program is allowed for acceptance.
+        util::set_field(&mut out, "check_mode", s("builtin_only"));
+    } else if let Err(error) = check_isolation(
         base,
         selected,
         &oci_profile,

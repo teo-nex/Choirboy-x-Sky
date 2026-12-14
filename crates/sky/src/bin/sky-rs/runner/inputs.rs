@@ -199,7 +199,7 @@ impl Plan {
             (Some(model), None) => base_config.with_model(model)?,
             (None, None) => base_config,
         };
-        let engine = engine::resolve(opts.one("engine"), engine::installed(&base).as_deref())?;
+        let engine = engine::for_provider(&base, opts.one("engine"), &config.provider_name)?;
         let (oci_profile, check_image) = if matches!(engine, Engine::Docker | Engine::Podman) {
             let profile = engine::resolve_oci_profile(&base, &project)?;
             let image_id = engine::profile_image_id(&profile);

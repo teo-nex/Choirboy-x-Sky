@@ -35,6 +35,8 @@ fn main() {
     invoke([binary, "install", "--prefix", base], env)
     invoke([sky, "setup", "--engine", "host", "--provider", "antigravity",
             "--agy-bin", agy, "--model", NEON], env)
+    doctor = invoke([sky, "doctor"], env)
+    assert doctor["ok"] and doctor["check_mode"] == "builtin_only", doctor
     project = home / "project"
     (project / "src").mkdir(parents=True)
     answer = project / "src/answer.txt"

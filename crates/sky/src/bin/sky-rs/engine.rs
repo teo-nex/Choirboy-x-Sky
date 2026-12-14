@@ -32,6 +32,28 @@ impl Engine {
     }
 }
 
+/// A Windows Antigravity installation explicitly configured for built-in
+/// checks cannot execute external host commands. Never infer host otherwise.
+pub fn for_provider(
+    base: &Path,
+    requested: Option<&str>,
+    provider: &str,
+) -> Result<Engine, String> {
+    let installed = installed(base);
+    if cfg!(windows)
+        && provider == "antigravity"
+        && matches!(requested, None | Some("auto" | "host"))
+    {
+        if installed.as_deref() == Some("host") {
+            return Ok(Engine::Host);
+        }
+        if requested == Some("host") {
+            return Err("Configure built-in checks in a fresh installation first".into());
+        }
+    }
+    resolve(requested, installed.as_deref())
+}
+
 /// Resolves `--engine` (or `auto`) against the installed engine marker.
 pub fn resolve(requested: Option<&str>, installed: Option<&str>) -> Result<Engine, String> {
     let requested = requested.unwrap_or("auto");

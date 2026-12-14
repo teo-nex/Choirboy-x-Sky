@@ -490,7 +490,8 @@ fn scope(base: &Path, args: &JsonValue) -> Result<Opts, String> {
     {
         return Err("Choose a dedicated project outside the installation".into());
     }
-    let engine = super::engine::resolve(None, super::engine::installed(base).as_deref())?;
+    let engine =
+        super::engine::for_provider(base, None, &super::config::load(base)?.provider_name)?;
     let mut opts = Opts::default();
     opts.flags.insert("scoped".into());
     for (k, v) in [

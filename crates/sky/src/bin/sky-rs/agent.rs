@@ -43,7 +43,7 @@ fn create_registration(base: &Path, opts: &Opts, attached: bool) -> Result<JsonV
     if project.starts_with(&base) || base.starts_with(&project) {
         return Err("Project and installation must be disjoint".into());
     }
-    let engine = engine::resolve(opts.one("engine"), engine::installed(&base).as_deref())?;
+    let engine = engine::for_provider(&base, opts.one("engine"), &config.provider_name)?;
     let checks = opts.all("check");
     if !(1..=selection::MAX_CHECKS).contains(&checks.len()) {
         return Err(format!("Declare 1-{} checks", selection::MAX_CHECKS));
