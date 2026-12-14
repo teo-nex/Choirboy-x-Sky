@@ -33,6 +33,13 @@ import sys
 import time
 
 home = Path.home()
+if sys.argv[1:] == ["--help"]:
+    assert not Path("SKY-BRIEF.md").exists()
+    if (home/"unsupported").exists():
+        print("  --settings-file path")
+    else:
+        print("  --settings string    session-only settings")
+    sys.exit(0)
 with (home / "calls").open("a") as log:
     print("called", file=log)
 args = sys.argv[1:]
@@ -40,7 +47,8 @@ assert args[0] == "--model"
 model = args[1]
 with (home / "models").open("a") as log:
     print(model, file=log)
-assert args[2:-1] == ["--mode", "accept-edits", "--sandbox", "--output-format", "stream-json", "--print"]
+assert args[2:4] == ["--settings", '{"useG1Credits":false}']
+assert args[4:-1] == ["--mode", "accept-edits", "--sandbox", "--output-format", "stream-json", "--print"]
 assert "SKY_API_KEY" not in os.environ and "GEMINI_API_KEY" not in os.environ
 brief = json.loads(Path("SKY-BRIEF.md").read_text())
 assert not Path("tests/check.py").exists() and not Path("ignored.txt").exists()
@@ -49,6 +57,11 @@ assert Path("spec.md").read_text() == "Produce OK"
 assert Path("answer.txt").read_text() == "TODO"
 assert "answer.txt" in brief["writable"] and "note.txt" in brief["create"]
 mode = (home / "case").read_text()
+if mode == "normalize":
+    settings = home / ".gemini/antigravity-cli/settings.json"
+    values = json.loads(settings.read_text())
+    values.pop("useG1Credits", None)
+    settings.write_text(json.dumps(values))
 if mode == "unavailable":
     print(json.dumps(dict(event="result",result=dict(status="ERROR",error="invalid model selection (private marker)"))))
     sys.exit(1)
@@ -207,7 +220,7 @@ def check_variants(binary, home, env, reg, args, command):
 
 
 def exercise(binary, home):
-    env = dict(HOME=str(home), PATH=os.environ["PATH"], SKY_API_KEY="fixture", GEMINI_API_KEY="fixture")
+    env = dict(HOME=str(home), TMPDIR=os.environ.get("TMPDIR", str(home.parent)), PATH=os.environ["PATH"], SKY_API_KEY="fixture", GEMINI_API_KEY="fixture")
     settings = home / ".gemini/antigravity-cli/settings.json"
     settings.parent.mkdir(parents=True)
     settings.write_text('{"useG1Credits":false}')
@@ -324,10 +337,29 @@ def exercise(binary, home):
             if process.poll() is None:
                 process.kill()
         assert calls.read_text() and json.loads(stdout)["status"] == "CANCELLED", stderr
-    settings.write_text('{"useG1Credits":true}')
-    assert run("paid", launch=False)["error"] == "AGY_CREDITS_NOT_DISABLED"
-    settings.write_text('{}')
-    assert run("missing", launch=False)["error"] == "AGY_CREDITS_NOT_DISABLED"
+    settings.write_text('{"useG1Credits":false,"unchanged":42}')
+    calls.write_text("")
+    (home / "case").write_text("normalize")
+    for turn in (1, 2):
+        result = delegate(reg, env, dict(args, request_id=f"normalized-{turn}"), [])
+        assert result["state"] == "SUCCEEDED", result
+        assert calls.read_text().splitlines() == ["called"] * turn
+        assert json.loads(settings.read_text()) == {"unchanged": 42}
+        assert invoke([sky, "doctor"], env)["ok"]
+    print("Two MCP runs after settings normalization passed")
+    marker = home / "unsupported"
+    marker.touch()
+    assert run("unsupported", launch=False)["error"] == "AGY_SETTINGS_UNSUPPORTED"
+    assert invoke([sky, "doctor"], env, 1)["agent_error"] == "AGY_SETTINGS_UNSUPPORTED"
+    marker.unlink()
+    for value in ('{"useG1Credits":true}', '{"useG1Credits":null}', '{"useG1Credits":0}',
+                  '{"useG1Credits":"false"}', '[]', 'null', '{', None):
+        if value is None:
+            settings.unlink()
+        else:
+            settings.write_text(value)
+        assert run("paid", launch=False)["error"] == "AGY_CREDITS_NOT_DISABLED"
+        assert invoke([sky, "doctor"], env, 1)["model_probe_attempts"] == 0
     settings.write_text('{"useG1Credits":false}')
     agy.write_text(FIXTURE + "\n")
     assert run("pin", launch=False)["error"] == "AGY_BINARY_CHANGED"

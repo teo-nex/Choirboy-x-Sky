@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 mod events;
 mod process;
 pub(super) use events::Report;
-pub(super) use process::invoke;
+pub(super) use process::{invoke, probe_settings};
 
 const CREDITS: &str = "AGY_CREDITS_NOT_DISABLED";
 
@@ -106,16 +106,23 @@ pub(super) fn executable(base: &Path) -> Result<PathBuf, String> {
     if get_str(&pin, "sha256") != Some(fingerprint(&path)?.as_str()) {
         return Err("AGY_BINARY_CHANGED".into());
     }
+    check_credits()?;
+    Ok(path)
+}
+
+fn check_credits() -> Result<(), String> {
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .ok_or(CREDITS)?;
     let settings = util::read_json(&home.join(".gemini/antigravity-cli/settings.json"), 1 << 20)
         .map_err(|_| CREDITS)?;
-    if settings.get("useG1Credits").and_then(JsonValue::as_bool) != Some(false) {
-        return Err(CREDITS.into());
+    // agy can omit default-valued keys on save. An omitted key is safe
+    // only with the explicit per-process override checked in process.rs.
+    match (settings.as_object(), settings.get("useG1Credits")) {
+        (Some(_), None | Some(JsonValue::Bool(false))) => Ok(()),
+        _ => Err(CREDITS.into()),
     }
-    Ok(path)
 }
 
 #[cfg(all(test, unix))]

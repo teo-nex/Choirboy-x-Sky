@@ -1079,11 +1079,15 @@ pub fn doctor(base: &Path, opts: &Opts) -> Result<(JsonValue, i32), String> {
     }
     if agent {
         util::set_field(&mut out, "model_route", s("external_agent"));
-        let readiness = crate::antigravity::executable(base).and_then(|_| {
+        let readiness = crate::antigravity::executable(base).and_then(|exe| {
             if opts.flag("check-model") {
                 Err("Antigravity does not support a model-only probe".to_string())
             } else {
-                Ok(())
+                crate::antigravity::probe_settings(
+                    &exe,
+                    std::time::Instant::now() + std::time::Duration::from_secs(8),
+                    || false,
+                )
             }
         });
         if let Err(error) = readiness {

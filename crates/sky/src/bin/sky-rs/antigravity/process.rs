@@ -45,29 +45,14 @@ fn stop(child: &mut std::process::Child) {
     let _ = child.wait();
 }
 
-pub(crate) fn invoke(
-    exe: &Path,
-    cwd: &Path,
-    model: &str,
-    report: &mut Report,
-    deadline: Instant,
-    cancelled: impl Fn() -> bool,
-) -> Result<(), String> {
+const UNSUPPORTED: &str = "AGY_SETTINGS_UNSUPPORTED";
+const NO_CREDITS: &str = r#"{"useG1Credits":false}"#;
+
+fn command(exe: &Path, cwd: &Path) -> Command {
     let mut command = Command::new(exe);
     command
         .current_dir(cwd)
         .env_clear()
-        .args([
-            "--model",
-            model,
-            "--mode",
-            "accept-edits",
-            "--sandbox",
-            "--output-format",
-            "stream-json",
-            "--print",
-            PROMPT,
-        ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -89,6 +74,49 @@ pub(crate) fn invoke(
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
+    command
+}
+
+// Help gets neither a task nor the project as its working directory. Reject
+// unsupported CLIs before sending a prompt, even on profiles with explicit false.
+pub(crate) fn probe_settings(
+    exe: &Path,
+    deadline: Instant,
+    cancelled: impl Fn() -> bool,
+) -> Result<(), String> {
+    let work = super::util::TempDir::new()?;
+    let mut help = command(exe, work.path());
+    help.arg("--help");
+    let probe_limit = Instant::now() + Duration::from_secs(8);
+    let output = run_cli(help, deadline.min(probe_limit), cancelled, None)?;
+    let supported = [&output.stdout, &output.stderr].into_iter().any(|bytes| {
+        String::from_utf8_lossy(bytes).lines().any(|line| {
+            let option = line.trim_start();
+            let option = option
+                .split_once(", ")
+                .filter(|(short, _)| short.len() == 2 && short.starts_with('-'))
+                .map_or(option, |(_, long)| long.trim_start());
+            option.split([' ', '=', '\t']).next() == Some("--settings")
+        })
+    });
+    if !output.status.success() || !supported {
+        return Err(UNSUPPORTED.into());
+    }
+    super::check_credits()
+}
+
+struct Output {
+    status: std::process::ExitStatus,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+fn run_cli(
+    mut command: Command,
+    deadline: Instant,
+    cancelled: impl Fn() -> bool,
+    started: Option<&mut bool>,
+) -> Result<Output, String> {
     let check = || {
         if cancelled() {
             Err("CANCELLED")
@@ -100,8 +128,13 @@ pub(crate) fn invoke(
     };
     check()?;
     let mut child = command.spawn().map_err(|_| "AGY_LAUNCH_FAILED")?;
-    report.started = true;
-    let stdout = capture(child.stdout.take().ok_or(IO_ERROR)?, 8 << 20);
+    let limit = if let Some(started) = started {
+        *started = true;
+        8 << 20
+    } else {
+        256 << 10
+    };
+    let stdout = capture(child.stdout.take().ok_or(IO_ERROR)?, limit);
     let stderr = capture(child.stderr.take().ok_or(IO_ERROR)?, 256 << 10);
     let mut streams = [None, None];
     let status = loop {
@@ -141,6 +174,41 @@ pub(crate) fn invoke(
     let [out, err] = streams;
     let out = finish(out, stdout)?;
     let err = finish(err, stderr)?;
+    Ok(Output {
+        status,
+        stdout: out,
+        stderr: err,
+    })
+}
+
+pub(crate) fn invoke(
+    exe: &Path,
+    cwd: &Path,
+    model: &str,
+    report: &mut Report,
+    deadline: Instant,
+    cancelled: impl Fn() -> bool,
+) -> Result<(), String> {
+    probe_settings(exe, deadline, &cancelled)?;
+    let mut task = command(exe, cwd);
+    task.args([
+        "--model",
+        model,
+        "--settings",
+        NO_CREDITS,
+        "--mode",
+        "accept-edits",
+        "--sandbox",
+        "--output-format",
+        "stream-json",
+        "--print",
+        PROMPT,
+    ]);
+    let Output {
+        status,
+        stdout: out,
+        stderr: err,
+    } = run_cli(task, deadline, cancelled, Some(&mut report.started))?;
     let parsed = events::parse(&out, cwd, model, report);
     if (!status.success() || parsed.is_err()) && events::quota(&err) {
         return Err("AGY_QUOTA_EXHAUSTED".into());
