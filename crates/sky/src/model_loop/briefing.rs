@@ -28,6 +28,28 @@ fn scoped_goal(draft: &crate::sealed::Draft, history: &[JsonValue]) -> Option<St
     (suffix.is_empty() || suffix.starts_with('\n')).then(|| format!("{USER_TASK}{suffix}"))
 }
 
+const EVIDENCE_GUIDANCE: &str = "\nFor sourced conclusions, check each field independently before writing. Retain every required citation, but omit a source if removing it leaves that claim fully supported. A record establishing one claim need not govern another. For short factual labels, preserve the primary source's exact wording where the requested format allows.";
+
+fn needs_evidence_guidance(draft: &crate::sealed::Draft) -> bool {
+    if !draft.write_scope.iter().any(|path| path.ends_with(".json")) {
+        return false;
+    }
+    draft.requirements.iter().any(|requirement| {
+        let text = requirement.text.to_ascii_lowercase();
+        [
+            "record id",
+            "primary record",
+            "citations",
+            "cite ",
+            "supporting evidence",
+            "substantiating",
+            "value and sources",
+        ]
+        .iter()
+        .any(|marker| text.contains(marker))
+    })
+}
+
 pub(super) fn compile_briefing_messages(
     draft: &crate::sealed::Draft,
     original_messages: &JsonValue,
@@ -105,6 +127,9 @@ pub(super) fn compile_briefing_messages(
         if selective_inputs {
             system_instructions.push_str(SELECTIVE_INPUT_GUIDANCE);
         }
+    }
+    if needs_evidence_guidance(draft) {
+        system_instructions.push_str(EVIDENCE_GUIDANCE);
     }
     if draft
         .inputs

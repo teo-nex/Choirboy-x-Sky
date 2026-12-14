@@ -316,3 +316,25 @@ fn exact_user_brief_is_sent_once_and_followup_is_kept() {
     d.requirements.push(d.requirements[0].clone());
     assert!(super::scoped_goal(&d, &raw).is_none());
 }
+
+#[test]
+fn citation_guidance_is_scoped_to_sourced_json_deliverables() {
+    let mut task = draft();
+    let instructions = |task: &Draft| {
+        let result = compile_briefing_messages(task, &J::Array(vec![]), false, &Default::default());
+        let system = result.as_array().unwrap()[0]
+            .get("content")
+            .unwrap()
+            .as_str()
+            .unwrap();
+        system.matches(super::EVIDENCE_GUIDANCE).count()
+    };
+    task.requirements[0].text = "Cite the primary records and their record IDs.".into();
+    assert_eq!(instructions(&task), 0);
+    task.write_scope = vec!["results.json".into()];
+    assert_eq!(instructions(&task), 1);
+    task.requirements[0].text = "Update the dependency sources and JSON schema.".into();
+    assert_eq!(instructions(&task), 0);
+    task.requirements[0].text = "Include a value and sources for each field.".into();
+    assert_eq!(instructions(&task), 1);
+}
