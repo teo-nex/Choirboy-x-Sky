@@ -1,0 +1,231 @@
+// Sky by NEXCORE · Created by Teo
+// Copyright (c) 2026 Teo
+// SPDX-License-Identifier: MPL-2.0
+
+use super::*;
+
+#[test]
+fn adversarial_boundaries_min_bytes_out_of_order_ref_and_failed_batch_rollback() {
+    let cancel = AtomicBool::new(false);
+
+    // 1. Exact COMPACT_MIN_TEXT_BYTES (256 vs 257) boundary:
+    //    256 bytes is NEVER compacted; 257 bytes IS compacted.
+    let sha_short = "1".repeat(64);
+    let sha_long = "2".repeat(64);
+    let text_256 = "a".repeat(COMPACT_MIN_TEXT_BYTES);
+    let text_257 = "b".repeat(COMPACT_MIN_TEXT_BYTES + 1);
+    let (c1, r1) = make_read_call(0, "short256", "s.rs", 1, &sha_short, &text_256);
+    let (c2, r2) = make_read_call(1, "long257", "l.rs", 1, &sha_long, &text_257);
+    let first_turn = one_turn::Outcome {
+        content: None,
+        reasoning_content: None,
+        rejected_tool_turn: None,
+        finish_reason: Some("tool_calls".into()),
+        usage: None,
+        error: None,
+        tool_calls: vec![c1, c2],
+        tool_results: vec![r1, r2],
+    };
+    let (c3, r3) = make_read_call(0, "next", "n.rs", 1, &"3".repeat(64), &"c".repeat(400));
+    let next_turn = one_turn::Outcome {
+        content: None,
+        reasoning_content: None,
+        rejected_tool_turn: None,
+        finish_reason: Some("tool_calls".into()),
+        usage: None,
+        error: None,
+        tool_calls: vec![c3],
+        tool_results: vec![r3],
+    };
+
+    let mut opt_hist = JsonValue::Array(vec![]);
+    let mut opt_notices = BudgetNotices::default();
+    let mut leg_hist = JsonValue::Array(vec![]);
+    let mut leg_indices = Vec::new();
+    commit_validated_tool_turn(
+        &mut opt_notices,
+        &mut opt_hist,
+        &first_turn,
+        &[],
+        192_000,
+        Deadline::Unlimited,
+        &cancel,
+    )
+    .unwrap();
+    legacy_commit_tool_turn(&mut leg_indices, &mut leg_hist, &first_turn, &[], 192_000).unwrap();
+
+    let full_next_len =
+        legacy_projected_pair_len(&leg_hist, &next_turn, &next_turn.tool_results, 192_000).unwrap();
+    // Force compaction by shrinking budget 10 bytes below uncompacted total.
+    let tight = full_next_len - 10;
+    let r_opt = commit_validated_tool_turn(
+        &mut opt_notices,
+        &mut opt_hist,
+        &next_turn,
+        &[],
+        tight,
+        Deadline::Unlimited,
+        &cancel,
+    );
+    let r_leg = legacy_commit_tool_turn(&mut leg_indices, &mut leg_hist, &next_turn, &[], tight);
+    assert_eq!(r_opt, r_leg);
+    assert_eq!(opt_hist, leg_hist);
+    assert_cache_matches_history(&opt_notices, &opt_hist);
+    // Verify short256 remained literal while long257 compacted.
+    let msgs = opt_hist.as_array().unwrap();
+    assert!(
+        msgs[1]
+            .get("content")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .contains(&text_256)
+    );
+    assert!(
+        msgs[2]
+            .get("content")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .contains(COMPACTED_READ_PREFIX)
+    );
+
+    // 2. Failed multi-read batch rollback MUST NOT pollute HistoryCache with uncommitted pages.
+    let before_hist = opt_hist.clone();
+    let (cb1, rb1) = make_read_call(0, "rb1", "ghost.rs", 1, &"9".repeat(64), &"g".repeat(600));
+    let (cb2, rb2) = make_read_call(1, "rb2", "ghost.rs", 1, &"9".repeat(64), &"g".repeat(600));
+    let doomed = one_turn::Outcome {
+        content: None,
+        reasoning_content: None,
+        rejected_tool_turn: None,
+        finish_reason: Some("tool_calls".into()),
+        usage: None,
+        error: None,
+        tool_calls: vec![cb1, cb2],
+        tool_results: vec![rb1, rb2],
+    };
+    assert_eq!(
+        commit_validated_tool_turn(
+            &mut opt_notices,
+            &mut opt_hist,
+            &doomed,
+            &[],
+            400,
+            Deadline::Unlimited,
+            &cancel,
+        ),
+        Err(CONTEXT_LIMIT)
+    );
+    assert_eq!(opt_hist, before_hist);
+    // Now commit the same ghost.rs page under a generous budget: must be literal (NOT referencing "rb1").
+    let (cg, rg) = make_read_call(
+        0,
+        "real_g",
+        "ghost.rs",
+        1,
+        &"9".repeat(64),
+        &"g".repeat(600),
+    );
+    let real_turn = one_turn::Outcome {
+        content: None,
+        reasoning_content: None,
+        rejected_tool_turn: None,
+        finish_reason: Some("tool_calls".into()),
+        usage: None,
+        error: None,
+        tool_calls: vec![cg],
+        tool_results: vec![rg],
+    };
+    commit_validated_tool_turn(
+        &mut opt_notices,
+        &mut opt_hist,
+        &real_turn,
+        &[],
+        192_000,
+        Deadline::Unlimited,
+        &cancel,
+    )
+    .unwrap();
+    let last = opt_hist
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()
+        .get("content")
+        .unwrap()
+        .as_str()
+        .unwrap();
+    assert!(!last.contains(REPEATED_READ_PREFIX));
+    assert!(last.contains(&"g".repeat(600)));
+
+    // 3. Synthetic out-of-order reference (before target) must NOT be rewritten on compaction.
+    let earlier_ref = JsonValue::Object(vec![
+        ("role".into(), JsonValue::String("tool".into())),
+        ("tool_call_id".into(), JsonValue::String("early_ref".into())),
+        (
+            "content".into(),
+            JsonValue::String(format!(
+                r#"{{"id":"early_ref","ok":true,"text":"{REPEATED_READ_PREFIX}\"target\"{REPEATED_READ_SUFFIX}"}}"#
+            )),
+        ),
+    ]);
+    let target_a = JsonValue::Object(vec![
+        ("role".into(), JsonValue::String("assistant".into())),
+        ("content".into(), JsonValue::Null),
+        (
+            "tool_calls".into(),
+            JsonValue::Array(vec![JsonValue::Object(vec![
+                ("id".into(), JsonValue::String("target".into())),
+                ("type".into(), JsonValue::String("function".into())),
+                (
+                    "function".into(),
+                    JsonValue::Object(vec![
+                        ("name".into(), JsonValue::String("code_read".into())),
+                        (
+                            "arguments".into(),
+                            JsonValue::String(r#"{"path":"t.rs","start":1}"#.into()),
+                        ),
+                    ]),
+                ),
+            ])]),
+        ),
+    ]);
+    let target_t = JsonValue::Object(vec![
+        ("role".into(), JsonValue::String("tool".into())),
+        ("tool_call_id".into(), JsonValue::String("target".into())),
+        (
+            "content".into(),
+            JsonValue::String(format!(
+                r#"{{"id":"target","ok":true,"path":"t.rs","revision":"{}","sha256":"{}","text":"{}","truncated":false}}"#,
+                "b".repeat(64),
+                "4".repeat(64),
+                "t".repeat(900),
+            )),
+        ),
+    ]);
+    let mut ooo_opt = JsonValue::Array(vec![earlier_ref, target_a, target_t]);
+    let mut ooo_leg = ooo_opt.clone();
+    let mut ooo_notices = BudgetNotices::default();
+    let mut ooo_leg_idx = Vec::new();
+    let ooo_limit = canonical_json_len(&ooo_opt, 0, usize::MAX).unwrap() + 100;
+    let ro = commit_validated_tool_turn(
+        &mut ooo_notices,
+        &mut ooo_opt,
+        &next_turn,
+        &[],
+        ooo_limit,
+        Deadline::Unlimited,
+        &cancel,
+    );
+    let rl = legacy_commit_tool_turn(&mut ooo_leg_idx, &mut ooo_leg, &next_turn, &[], ooo_limit);
+    assert_eq!(ro, rl);
+    assert_eq!(ooo_opt, ooo_leg);
+    assert!(
+        ooo_opt.as_array().unwrap()[0]
+            .get("content")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .contains(REPEATED_READ_PREFIX)
+    );
+}

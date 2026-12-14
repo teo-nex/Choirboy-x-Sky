@@ -345,9 +345,11 @@ impl Session<'_> {
             turn,
             projected_results,
             complete,
-            bytes,
-            until,
-            cancel,
+            CommitLimits {
+                budget: bytes,
+                deadline: until,
+                cancel,
+            },
         ) {
             Ok(decision) => Ok(Next::Committed(decision)),
             Err(error) => {
