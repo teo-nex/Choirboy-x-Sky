@@ -30,12 +30,18 @@ pub enum ClientGuide {
 
 impl ClientGuide {
     pub fn from_initialize(params: &JsonValue) -> Self {
+        Self::identified(params).unwrap_or(Self::Codex)
+    }
+
+    /// Missing clientInfo keeps the historical prompt, but cannot opt a
+    /// legacy client into a different receipt format.
+    fn identified(params: &JsonValue) -> Option<Self> {
         match params
             .get("clientInfo")
             .and_then(|v| v.get("name"))
             .and_then(JsonValue::as_str)
         {
-            None | Some("") => Self::Codex,
+            None | Some("") => None,
             Some(name)
                 if name
                     .to_ascii_lowercase()
@@ -43,10 +49,16 @@ impl ClientGuide {
                     .find(|token| !token.is_empty() && *token != "openai")
                     == Some("codex") =>
             {
-                Self::Codex
+                Some(Self::Codex)
             }
-            Some(_) => Self::Native,
+            Some(_) => Some(Self::Native),
         }
+    }
+
+    pub fn negotiate(params: &JsonValue, compact: &mut bool) -> Self {
+        let client = Self::identified(params);
+        *compact |= client == Some(Self::Codex);
+        client.unwrap_or(Self::Codex)
     }
 
     pub fn terminal(self, description: &str) -> String {

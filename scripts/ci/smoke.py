@@ -192,7 +192,7 @@ with local_provider() as provider:
             assert not result['isError'], result
             return json.loads(result['content'][0]['text'])
         try:
-            send('initialize',{'protocolVersion':'2025-06-18'},1)
+            send('initialize',{'protocolVersion':'2025-06-18','clientInfo':{'name':'codex-mcp-client','version':'1'}},1)
             assert response(1)['protocolVersion']=='2025-06-18'
             send('tools/list',{},2)
             delegate=next(tool for tool in response(2)['tools'] if tool['name']=='sky_delegate')
@@ -205,7 +205,11 @@ with local_provider() as provider:
             assert result['state']=='SUCCEEDED' and (Path(result['candidate'])/'docs/fixture/answer.md').read_bytes()==b'OK',result
             assert (Path(result['candidate'])/requirements).read_bytes()==(project/requirements).read_bytes()
             assert not (project/'docs/fixture/answer.md').exists() and len(requests)==2
-            report('mcp-delegation',state=result['state'],original_intact=True,fixture_model_calls=len(requests),usage=result.get('usage'))
+            assert 'usage' not in result and result['checks']
+            send('tools/call',{'name':'sky_result','arguments':{'request_id':args['request_id'],'project':str(project)}},30)
+            full=tool_result(30)['final']['result']
+            assert full['usage'] and full['candidate']==result['candidate'] and len(requests)==2
+            report('mcp-delegation',state=result['state'],original_intact=True,fixture_model_calls=len(requests),usage=full['usage'])
             args['request_id']='cancelled-task'
             send('tools/call',{'name':'sky_delegate','arguments':args},'cancel-test')
             assert inflight.wait(30), 'The fixture never received the cancellation-test request'

@@ -545,6 +545,10 @@ impl SessionClient {
     }
 
     fn open_with_grants(base: &Path, grants: &[&str]) -> Self {
+        Self::initialize(base, grants, "{}")
+    }
+
+    fn initialize(base: &Path, grants: &[&str], params: &str) -> Self {
         let mut child = Command::new(base.join("bin/sky-rs"))
             .args(["serve", "--session-projects", "--base"])
             .arg(base)
@@ -561,7 +565,7 @@ impl SessionClient {
             input,
             output,
         };
-        client.rpc(1, "initialize", "{}");
+        client.rpc(1, "initialize", params);
         client
     }
 
@@ -858,6 +862,28 @@ fn session_delegation_returns_summary_and_keeps_full_result_available() {
         assert_eq!(summary.get(key), verified.get(key), "different {key}");
     }
 
+    client.close();
+    let mut codex =
+        SessionClient::initialize(&base, &[], r#"{"clientInfo":{"name":"codex-mcp-client"}}"#);
+    let compact = payload(codex.rpc(1, "tools/call", &delegation));
+    for field in ["candidate", "candidate_receipt_sha256", "checks"] {
+        assert_eq!(compact.get(field), verified.get(field));
+    }
+    for field in ["usage", "run_id", "final", "worker_telemetry"] {
+        assert!(compact.get(field).is_none());
+    }
+    let detailed = payload(codex.rpc(2, "tools/call", result_query));
+    assert_eq!(
+        detailed
+            .get("final")
+            .unwrap()
+            .get("result")
+            .unwrap()
+            .get("usage"),
+        verified.get("usage")
+    );
+    codex.close();
+
     // Older servers saved fixed requests and policies without the routing index.
     let index = base
         .join("runs/session-requests")
@@ -867,7 +893,6 @@ fn session_delegation_returns_summary_and_keeps_full_result_available() {
             sky::sha256::hex(project.to_str().unwrap().as_bytes())
         ));
     fs::remove_file(index).unwrap();
-    client.close();
     let mut client = SessionClient::open(&base);
     assert_eq!(payload(client.rpc(10, "tools/call", &delegation)), summary);
     // A second project may use the same ID. Seed the precise state left by an

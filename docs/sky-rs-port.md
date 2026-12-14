@@ -183,6 +183,8 @@ Register the installed binary once per client. Open a new session after merging 
 | Codex | `agent-config --codex` updates the profile |
 | Pi, Oh My Pi, DSH, Hermes, OpenCode, Command Code | `agent-config --client pi --compact-replies` prints a fragment. Substitute `pi`, `omp`, `dsh`, `hermes`, `opencode` or `command-code` |
 
+Local session and fixed-policy servers automatically select compact receipts when the MCP handshake identifies Codex. Restart the client after upgrading. Existing registrations work unchanged. Anonymous clients retain full responses unless they explicitly opt in. Use `sky_result` with the original request ID to retrieve full usage. On fixed policies, `summary_only: false` requests a full direct receipt.
+
 `--compact-replies` limits the receipt sent to the parent. It has no effect on provider routing. Keep the parent on a stable model and tool set when comparing sessions. For Hermes profiles with a named Responses provider, select that provider in `model.provider` and set `api_mode: codex_responses` on its entry under `providers`. For OpenCode, a dedicated primary agent can keep instructions short and consistent across tasks. For example, add this entry under `agent` in `opencode.json` and select it with `opencode run --agent sky`. Keep your existing permissions.
 
 ```json

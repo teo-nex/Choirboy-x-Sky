@@ -44,7 +44,7 @@ After verification, run these commands in the same shell for ChatGPT and the mac
   "$SKY" agent-config
 ```
 
-Check that `doctor` reports `"ok": true`. For Codex, run `"$SKY" agent-config --codex` to register automatically. For other clients, add the printed MCP settings. Open a fresh session and look for `sky_delegate`.
+Check that `doctor` reports `"ok": true`. For Codex, run `"$SKY" agent-config --codex` to register automatically. For other clients, add the printed MCP settings. Open a fresh session and look for `sky_delegate`. Sky 5.0.6 sends compact success receipts when Codex identifies itself over local MCP. Use `sky_result` with the same project and request ID for full usage and diagnostics. This does not start another worker.
 
 In a Python project with `search.py` and `test_search.py`, try this request.
 

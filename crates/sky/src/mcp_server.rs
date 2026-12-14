@@ -817,6 +817,7 @@ fn serve_with(
     let stdin = io::stdin();
     let stdout: SharedOutput = Arc::new(Mutex::new(io::stdout()));
     let mut reader = io::BufReader::new(stdin.lock());
+    let mut compact_replies = compact_replies;
     let mut initialized = false;
     let mut client_guide = ClientGuide::Codex;
     let mut terminal_jobs: BTreeMap<String, String> = BTreeMap::new();
@@ -852,7 +853,7 @@ fn serve_with(
                         .and_then(JsonValue::as_str),
                 );
                 if !initialized {
-                    client_guide = ClientGuide::from_initialize(&request.params);
+                    client_guide = ClientGuide::negotiate(&request.params, &mut compact_replies);
                     initialized = true;
                 }
                 let instructions = {

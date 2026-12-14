@@ -71,6 +71,7 @@ fn native_catalog_preserves_tool_order_and_schemas_for_declared_clients() {
         ("OpenCode", false),
         ("command-code", false),
         ("codex-mcp-client", true),
+        ("codex_cli_rs", true),
     ] {
         let client = object(vec![(
             "clientInfo",
@@ -80,7 +81,15 @@ fn native_catalog_preserves_tool_order_and_schemas_for_declared_clients() {
             ClientGuide::from_initialize(&client) == ClientGuide::Codex,
             codex
         );
+        for forced in [false, true] {
+            let mut compact = forced;
+            ClientGuide::negotiate(&client, &mut compact);
+            assert_eq!(compact, forced || codex);
+        }
     }
+    let mut compact = false;
+    ClientGuide::negotiate(&JsonValue::Null, &mut compact);
+    assert!(!compact);
     assert!(ClientGuide::from_initialize(&JsonValue::Null) == ClientGuide::Codex);
 }
 

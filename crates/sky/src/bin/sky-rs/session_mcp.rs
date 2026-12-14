@@ -739,7 +739,7 @@ impl Replay {
 pub fn serve(base: &Path, opts: &Opts) -> Result<i32, String> {
     let base = base.canonicalize().map_err(|_| "Missing installation")?;
     let grants = SessionGrants::new(&base, opts)?;
-    let compact_replies = opts.flag("compact-replies");
+    let mut compact_replies = opts.flag("compact-replies");
     let mut reader = io::stdin().lock();
     let mut client_guide = None;
     let mut jobs = BTreeMap::<(String, String), Job>::new();
@@ -785,8 +785,9 @@ pub fn serve(base: &Path, opts: &Opts) -> Result<i32, String> {
         let params = request.params;
         let response = match request.method.as_str() {
             "initialize" => {
-                client_guide
-                    .get_or_insert_with(|| sky::mcp_server::ClientGuide::from_initialize(&params));
+                client_guide.get_or_insert_with(|| {
+                    sky::mcp_server::ClientGuide::negotiate(&params, &mut compact_replies)
+                });
                 result_response(
                     id,
                     util::obj(vec![
