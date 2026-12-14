@@ -10,7 +10,7 @@ import tempfile
 import tomllib
 
 
-# Pinned archive checksums from the 4.9, 4.9.1 and 4.9.2 release manifests.
+# Pinned archive checksums from previous release manifests.
 ARCHIVES = {
     "sky-native-0.1.0-beta.4.9-linux-x86_64.tar.gz": "5a24cb4f043d09320de9ee8c56f2ec5df3b9e08385bb69ccb61e61a437655146",
     "sky-native-0.1.0-beta.4.9-macos-arm64.tar.gz": "b8e4eaa87033fa3ba89566f1869d9350715681ab33bec20e6d5b6139c03e2f65",
@@ -24,6 +24,9 @@ ARCHIVES = {
     "sky-native-0.1.0-beta.5.0.2-linux-x86_64.tar.gz": "e57e472f89c2a6add9ef6b34f1ff67533eef3a0887f055ef4a0ef0408e1fc772",
     "sky-native-0.1.0-beta.5.0.2-macos-arm64.tar.gz": "de35d551bc845f2ddc1b1b050ca91ba74c749ca5f2d3768ecdc8c36fd683e8ab",
     "sky-native-0.1.0-beta.5.0.2-windows-x86_64.tar.gz": "2c82a6cab5b7a7d79be16c716d6c2f340ec30b9f598e4a56212ce973d9d183e2",
+    "sky-native-0.1.0-beta.5.0.3-linux-x86_64.tar.gz": "1a525e0918551d1c0cb7aeabe52bd4138474d88d6a76d55851aac3a0b2827823",
+    "sky-native-0.1.0-beta.5.0.3-macos-arm64.tar.gz": "a7392ecf051aae5481cef5b9818e9ca3a2d00034557994c62045e3a9f79deb50",
+    "sky-native-0.1.0-beta.5.0.3-windows-x86_64.tar.gz": "a214da194889b10724164729bbdf7bf6ebe8c420dc72dba624ebbac9ad36cdbf",
 }
 
 

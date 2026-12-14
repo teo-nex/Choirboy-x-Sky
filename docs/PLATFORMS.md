@@ -2,9 +2,13 @@
 
 ## Sky v5 Beta
 
-[5.0.3 downloads](https://github.com/teo-nex/Sky/releases/tag/v0.1.0-beta.5.0.3) · [5.0.3 platform checks and checksums](https://github.com/teo-nex/Sky/releases/download/v0.1.0-beta.5.0.3/QUALIFICATION.json) · [SSH setup](SKY-5-REMOTE.ru.md)
+[5.0.4 downloads](https://github.com/teo-nex/Sky/releases/tag/v0.1.0-beta.5.0.4) · [5.0.4 platform checks and checksums](https://github.com/teo-nex/Sky/releases/download/v0.1.0-beta.5.0.4/QUALIFICATION.json) · [SSH setup](SKY-5-REMOTE.ru.md)
 
-The [Antigravity CLI worker](ANTIGRAVITY-TEST.ru.md) is experimental. The offline macOS arm64 test exercises local CLI and MCP tasks with a simulated `agy` process and the native macOS sandbox. Live sign-in, model availability and billing depend on the account and remain unverified. The other platforms have no equivalent Antigravity test.
+The [Antigravity CLI worker](ANTIGRAVITY-TEST.ru.md) is experimental. The offline macOS arm64 test exercises local CLI and MCP tasks with a simulated `agy` process and the native macOS sandbox. Live sign-in, model availability and billing depend on the account and remain unverified. See the linked qualification record for checks outside the platform matrix.
+
+## Previous release 5.0.3
+
+[Builds](https://github.com/teo-nex/Sky/actions/runs/49309752551) and [qualification](https://github.com/teo-nex/Sky/releases/download/v0.1.0-beta.5.0.3/QUALIFICATION.json) for the first experimental Antigravity worker.
 
 ## Previous release 5.0.2
 

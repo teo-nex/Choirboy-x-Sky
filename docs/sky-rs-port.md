@@ -58,25 +58,25 @@ On `SUCCEEDED`, inspect the returned `verified_artifact` or open the candidate o
 
 ## Build and install
 
-Download the archive for your OS and the separate `SHA256SUMS` from the public release. The table gives the checksum command for each archive. Match its SHA-256 to the line with the exact archive name before extracting it. Run the install commands below from the extracted directory. Allow at least 5 GiB of free space on the installation volume for runs. [v5 Beta downloads](https://github.com/teo-nex/Sky/releases/tag/v0.1.0-beta.5.0.3) · [Latest release](https://github.com/teo-nex/Sky/releases/latest)
+Download the archive for your OS and the separate `SHA256SUMS` from the public release. The table gives the checksum command for each archive. Match its SHA-256 to the line with the exact archive name before extracting it. Run the install commands below from the extracted directory. Allow at least 5 GiB of free space on the installation volume for runs. [v5 Beta downloads](https://github.com/teo-nex/Sky/releases/tag/v0.1.0-beta.5.0.4) · [Latest release](https://github.com/teo-nex/Sky/releases/latest)
 
 | Platform | Check the downloaded archive |
 | --- | --- |
-| macOS Apple Silicon | `shasum -a 256 sky-native-0.1.0-beta.5.0.3-macos-arm64.tar.gz` |
-| Windows x64, PowerShell | `Get-FileHash -Algorithm SHA256 .\sky-native-0.1.0-beta.5.0.3-windows-x86_64.tar.gz` |
-| Linux x64 | `sha256sum sky-native-0.1.0-beta.5.0.3-linux-x86_64.tar.gz` |
+| macOS Apple Silicon | `shasum -a 256 sky-native-0.1.0-beta.5.0.4-macos-arm64.tar.gz` |
+| Windows x64, PowerShell | `Get-FileHash -Algorithm SHA256 .\sky-native-0.1.0-beta.5.0.4-windows-x86_64.tar.gz` |
+| Linux x64 | `sha256sum sky-native-0.1.0-beta.5.0.4-linux-x86_64.tar.gz` |
 
 On macOS or Linux, install and check the receipt in the same shell.
 
 ```sh
-SKY="$HOME/.sky-native-5.0.3/bin/sky-rs"
-./sky-rs install --prefix "$HOME/.sky-native-5.0.3" && "$SKY" verify
+SKY="$HOME/.sky-native-5.0.4/bin/sky-rs"
+./sky-rs install --prefix "$HOME/.sky-native-5.0.4" && "$SKY" verify
 ```
 
 In Windows PowerShell, keep this session open for setup.
 
 ```powershell
-$prefix = Join-Path $env:USERPROFILE '.sky-native-5.0.3'
+$prefix = Join-Path $env:USERPROFILE '.sky-native-5.0.4'
 $sky = Join-Path $prefix 'bin\sky-rs.exe'
 .\sky-rs.exe install --prefix $prefix
 if ($LASTEXITCODE -eq 0) { & $sky verify }
@@ -148,7 +148,20 @@ On Apple Silicon, install the official CLI separately, sign in with `agy` and di
 "$SKY" doctor
 ```
 
-Use the full ID or select a level with `--effort`. MCP checks the final model ID against the allowed models after applying `reasoning_effort`. A different model reported by the CLI fails the task. Sky checks the CLI binary hash and requires `"useG1Credits": false`. The CLI runs with your user privileges. Use a dedicated account and review the candidate manually. This mode does not support `--apply`. See the [setup and test guide](ANTIGRAVITY-TEST.ru.md) for limits and examples.
+Use the full ID or select a level with `--effort`. MCP checks the final model ID against the allowed models after applying `reasoning_effort`. A different model reported by the CLI fails the task. Sky checks the CLI hash and `--settings` support, then passes `--settings '{"useG1Credits":false}'` on every task. A readable settings object may omit this default. Explicit `true`, a non-boolean value, or unreadable or malformed settings stop the run. The CLI runs with your user privileges. Use a dedicated account and review the candidate manually. This mode does not support `--apply`. See the [setup and test guide](ANTIGRAVITY-TEST.ru.md) for limits and examples.
+
+### Project images
+
+Configure a Docker or Podman installation first. To check a project with a different local image, use the installed binary and a full image ID. Keep the installation and the project in separate directories.
+
+```sh
+"$SKY" setup --project "$PROJECT" --image "$IMAGE_ID"
+"$SKY" doctor --project "$PROJECT"
+```
+
+The binding uses the canonical project path. Projects without a binding use the installation default. An unreadable or invalid binding stops the run. The operator chooses the image outside the worker request.
+
+If a run reports `RESULT_WRITE_FAILED` or `publication_error`, inspect the receipt, `APPLY-STATUS.json` and the working files before retrying. The edit may already have been applied even though the command exited with an error.
 
 ### Local Responses gateway
 
@@ -281,7 +294,7 @@ The following example shows the **arguments** for the `sky_delegate` tool. Repla
 
 Session delegation snapshots only selected files. Its working set is bounded at 2,048 files, 4 MiB per file and 32 MiB total. The worker context has a separate default ceiling of 192,000 bytes. For a CLI job that should also snapshot just the declared files, pass `run --scoped`. [Worker context and model grants](#other-native-commands)
 
-Check snapshots exclude `.git`, including the index. Use checks that read the selected files directly. To check a diff against a reference file with Git, include that file in `check_inputs` and use `git diff --no-index --check -- reference.py search.py` in a check image that provides Git.
+Check snapshots exclude `.git`, including the index. Use checks that read the selected files directly. Sky rejects plain `git diff --check` before inference. A raw `git diff --no-index --check` can return 1 even for a clean edit, which would fail the check. Prefer a file linter or a project test that exits zero on success.
 
 Wait for the `sky_delegate` reply. With `state: SUCCEEDED`, inspect the files in the directory named by `candidate` and review the check results. MCP leaves the source project untouched. Windows requires manual transfer after review.
 
