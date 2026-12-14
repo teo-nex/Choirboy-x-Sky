@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use sky::native_fs::{FileSnapshot, Root};
 
@@ -458,16 +458,14 @@ pub fn validate_scope(
         writes.insert(path.clone());
     }
     let mut creates = BTreeSet::new();
-    let mut occupied: BTreeSet<String> = selection
-        .files
-        .keys()
-        .map(|name| launcher_security_name_fold(name))
-        .collect();
-    let input_dirs: BTreeSet<PathBuf> = if scoped {
-        sky::candidate_delivery::input_directories(project, selection.files.keys())
-    } else {
-        BTreeSet::new()
-    };
+    let mut occupied = BTreeSet::new();
+    let mut input_dirs = BTreeSet::new();
+    if !creates_in.is_empty() {
+        occupied.extend(selection.files.keys().map(|name| launcher_security_name_fold(name)));
+        if scoped {
+            input_dirs = sky::candidate_delivery::input_directories(project, selection.files.keys());
+        }
+    }
     for path in creates_in {
         if !creates.insert(path.clone()) {
             continue;
@@ -542,6 +540,17 @@ mod tests {
             validate_scope(project, &selection, &[], &[name.into()], true).unwrap();
         }
         assert!(validate_scope(project, &selection, &[], &["other/out.txt".into()], true).is_err());
+    }
+
+    #[test]
+    fn edit_only_scope_still_requires_selected_writes() {
+        let temp = super::super::util::TempDir::new().unwrap();
+        fs::write(temp.path().join("input.txt"), b"input").unwrap();
+        let selection = select(temp.path(), Some(&["input.txt".into()])).unwrap();
+        assert!(validate_scope(temp.path(), &selection, &["input.txt".into()], &[], true).is_ok());
+        assert!(
+            validate_scope(temp.path(), &selection, &["missing.txt".into()], &[], true).is_err()
+        );
     }
 
     #[test]
