@@ -461,9 +461,15 @@ pub fn validate_scope(
     let mut occupied = BTreeSet::new();
     let mut input_dirs = BTreeSet::new();
     if !creates_in.is_empty() {
-        occupied.extend(selection.files.keys().map(|name| launcher_security_name_fold(name)));
+        occupied.extend(
+            selection
+                .files
+                .keys()
+                .map(|name| launcher_security_name_fold(name)),
+        );
         if scoped {
-            input_dirs = sky::candidate_delivery::input_directories(project, selection.files.keys());
+            input_dirs =
+                sky::candidate_delivery::input_directories(project, selection.files.keys());
         }
     }
     for path in creates_in {

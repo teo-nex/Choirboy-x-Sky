@@ -153,21 +153,23 @@ pub fn resolve_oci_profile(base: &Path, canonical_project: &Path) -> Result<Path
         .ok_or("Non-Unicode project path")?;
     let bound = project_profile_path(base, canonical_project)?;
     match bound.symlink_metadata() {
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(base.join("runtime/engine.json")),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            Ok(base.join("runtime/engine.json"))
+        }
         Err(err) => Err(format!("Cannot inspect project OCI profile: {err}")),
         Ok(meta) if !meta.is_file() => Err("Invalid project OCI profile file type".into()),
         Ok(_) => {
-        let text = sky::contract::read_control_file(&bound)?;
-        let doc = sky::json::parse_control(&text)
-            .map_err(|_| "Invalid project OCI profile".to_string())?;
-        let recorded = doc
-            .get("project")
-            .and_then(sky::json::JsonValue::as_str)
-            .ok_or("Project OCI profile is missing its canonical project path")?;
-        if recorded != expected {
-            return Err("Project OCI profile does not match canonical project path".into());
-        }
-        Ok(bound)
+            let text = sky::contract::read_control_file(&bound)?;
+            let doc = sky::json::parse_control(&text)
+                .map_err(|_| "Invalid project OCI profile".to_string())?;
+            let recorded = doc
+                .get("project")
+                .and_then(sky::json::JsonValue::as_str)
+                .ok_or("Project OCI profile is missing its canonical project path")?;
+            if recorded != expected {
+                return Err("Project OCI profile does not match canonical project path".into());
+            }
+            Ok(bound)
         }
     }
 }

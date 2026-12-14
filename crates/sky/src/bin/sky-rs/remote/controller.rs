@@ -79,7 +79,7 @@ fn forward(
     raw: &[u8],
     deadline: Instant,
 ) -> Result<(), String> {
-    let url = provider::endpoint(&bridge.url)?;
+    let url = provider::endpoint(&bridge.url, "controller")?;
     let headers = vec![
         ("authorization".into(), format!("Bearer {}", bridge.token)),
         ("content-type".into(), "application/json".into()),

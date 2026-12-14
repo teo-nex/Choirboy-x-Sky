@@ -79,7 +79,7 @@ pub fn manage(base: &Path, opts: &Opts, login: bool) -> Result<JsonValue, String
         }
     } else {
         let url = opts.one("base-url").unwrap_or(gateway(kind)?);
-        provider::endpoint(url)?;
+        provider::endpoint(url, "custom")?;
         if headless || opts.all("account").len() != 1 {
             return Err("Choose one gateway --account NAME".into());
         }

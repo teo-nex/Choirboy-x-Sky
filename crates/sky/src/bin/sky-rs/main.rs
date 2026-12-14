@@ -505,6 +505,7 @@ model options:
   --provider antigravity       external agy worker (scoped candidates only)
   --agy-bin PATH               absolute path to the installed agy CLI
   --provider controller        runner receives inference over SSH from the controller
+  --provider loopback-responses  use a local streaming Responses gateway per worker
   --base-url URL               provider or local gateway URL
   --model MODEL                model name
   --key-env NAME               environment variable containing the API key

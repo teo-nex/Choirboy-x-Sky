@@ -4,8 +4,8 @@
 
 //! `setup` and `doctor` for the draft launcher.
 //!
-//! Local gateways use the core protocol directly. For HTTPS providers the
-//! launcher creates a temporary worker route and retains the upstream key.
+//! The launcher creates a temporary worker route for the configured protocol
+//! and retains the upstream key.
 
 use sky::container_engine::expected_image_architecture;
 use std::io::Read;
@@ -74,7 +74,7 @@ impl ConfigFile {
         }
         let mut worker = self.clone();
         if self.provider_name != "gateway" || self.base_url.starts_with("https://") {
-            provider::endpoint(&self.base_url)?;
+            provider::endpoint(&self.base_url, &self.provider_name)?;
             worker.base_url = "http://127.0.0.1:1/v1".into();
         }
         sky::model_client::Config::parse(&worker.text()).map(|_| ())
@@ -131,7 +131,7 @@ impl ConfigFile {
         };
         let mut worker = self.clone();
         // Only the custom/gateway adapter treats "none" as an omitted field.
-        // ChatGPT Responses and the stdio relay forward an explicit "none".
+        // Both Responses adapters and the stdio relay forward an explicit "none".
         worker.omit_none_effort = bridge.omit_none_effort;
         worker.chatgpt = false;
         worker.base_url = bridge.url.clone();
@@ -185,6 +185,7 @@ pub fn parse_text(text: &str) -> Result<ConfigFile, String> {
                 Some(
                     "custom"
                         | "opencode-go"
+                        | provider::LOOPBACK_RESPONSES
                         | "google"
                         | "omniroute"
                         | "omp"
@@ -194,7 +195,6 @@ pub fn parse_text(text: &str) -> Result<ConfigFile, String> {
             ) =>
         {
             let url = url.as_str().ok_or("Invalid upstream URL")?;
-            provider::endpoint(url)?;
             url.to_owned()
         }
         _ => return Err("Unsupported provider configuration".into()),
@@ -298,9 +298,16 @@ pub(super) fn create_config(opts: &Opts) -> Result<ConfigFile, String> {
     }
     let preset = match opts.one("provider") {
         Some("opencode-go") => true,
-        None | Some("custom" | "controller" | "omniroute" | "omp" | "google" | "antigravity") => {
-            false
-        }
+        None
+        | Some(
+            "custom"
+            | provider::LOOPBACK_RESPONSES
+            | "controller"
+            | "omniroute"
+            | "omp"
+            | "google"
+            | "antigravity",
+        ) => false,
         Some(other) => return Err(format!("Unknown provider: {other}")),
     };
     let base_url = match kind {
@@ -324,7 +331,7 @@ pub(super) fn create_config(opts: &Opts) -> Result<ConfigFile, String> {
             .to_string(),
     };
     if opts.one("provider").is_some() {
-        provider::endpoint(&base_url)?;
+        provider::endpoint(&base_url, kind)?;
         if preset && base_url.trim_end_matches('/') != "https://opencode.ai/zen/go/v1" {
             return Err(
                 "Use --provider custom and an explicit --key-env for a different endpoint".into(),
@@ -550,8 +557,15 @@ pub fn setup(base: &Path, opts: &Opts) -> Result<JsonValue, String> {
 fn setup_project_image(base: &Path, opts: &Opts, project_arg: &str) -> Result<JsonValue, String> {
     if opts.flag("chatgpt")
         || opts.flag("headless")
-        || ["agy-bin", "account", "google-project", "google-location", "effort"]
-            .iter().any(|key| opts.one(key).is_some())
+        || [
+            "agy-bin",
+            "account",
+            "google-project",
+            "google-location",
+            "effort",
+        ]
+        .iter()
+        .any(|key| opts.one(key).is_some())
         || opts.flag("native-sandbox")
         || opts.one("base-url").is_some()
         || opts.one("model").is_some()
@@ -568,9 +582,9 @@ fn setup_project_image(base: &Path, opts: &Opts, project_arg: &str) -> Result<Js
                 .into(),
         );
     }
-    let image = opts
-        .one("image")
-        .ok_or("Project image binding requires --image repository@sha256:digest or sha256:digest")?;
+    let image = opts.one("image").ok_or(
+        "Project image binding requires --image repository@sha256:digest or sha256:digest",
+    )?;
     super::install::verify(base).map_err(|error| {
         format!(
             "Expected an installed Sky prefix at {}: {error}",
@@ -580,7 +594,9 @@ fn setup_project_image(base: &Path, opts: &Opts, project_arg: &str) -> Result<Js
     let base_canonical =
         std::fs::canonicalize(base).map_err(|e| format!("--base does not resolve: {e}"))?;
     if !base_canonical.join("config.json").exists() {
-        return Err("Configure the base installation with setup before binding project images.".into());
+        return Err(
+            "Configure the base installation with setup before binding project images.".into(),
+        );
     }
     let project = std::fs::canonicalize(project_arg)
         .map_err(|e| format!("--project does not resolve: {e}"))?;
@@ -623,13 +639,8 @@ fn setup_project_image(base: &Path, opts: &Opts, project_arg: &str) -> Result<Js
         .and_then(JsonValue::as_str)
         .ok_or("Missing engine endpoint in base engine configuration")?;
 
-    let profile = sky::container_engine::provision(
-        kind,
-        &binary,
-        endpoint,
-        image,
-        opts.flag("pull-image"),
-    )?;
+    let profile =
+        sky::container_engine::provision(kind, &binary, endpoint, image, opts.flag("pull-image"))?;
     inspect_image_architecture(
         sky::container_engine::Engine::load(&profile)?.command(),
         image,
@@ -982,8 +993,7 @@ pub fn doctor(base: &Path, opts: &Opts) -> Result<(JsonValue, i32), String> {
     let installed = engine::installed(base);
     let project = match opts.one("project") {
         Some(value) => Some(
-            std::fs::canonicalize(value)
-                .map_err(|e| format!("--project does not resolve: {e}"))?,
+            std::fs::canonicalize(value).map_err(|e| format!("--project does not resolve: {e}"))?,
         ),
         None => None,
     };
@@ -1371,6 +1381,53 @@ mod tests {
 mod audit_provider_tests {
     use super::*;
     #[test]
+    fn loopback_responses_setup_is_shared_by_all_client_registrations() {
+        use super::super::registration::{NativeClient, entry};
+        let temp = util::TempDir::new().unwrap();
+        let base = temp.path().join("install");
+        super::super::install::install(&base, None).unwrap();
+        let mut opts = Opts::default();
+        let url = "http://127.0.0.1:9000/nested/v1/";
+        for (k, v) in [
+            ("engine", "host"),
+            ("model", "fixture"),
+            ("provider", "loopback-responses"),
+            ("base-url", url),
+            ("key-env", "SKY_TEST_KEY"),
+            ("reasoning-effort", "medium"),
+        ] {
+            opts.values.insert(k.into(), vec![v.into()]);
+        }
+        setup(&base, &opts).unwrap();
+        let cfg = load(&base).unwrap();
+        assert_eq!(cfg.provider_name, "loopback-responses");
+        assert_eq!(cfg.reasoning_effort, "medium");
+        assert_eq!(cfg.base_url, url);
+        assert_eq!(
+            provider::endpoint(url, &cfg.provider_name).unwrap().path,
+            "/nested/v1/responses"
+        );
+        assert_eq!(
+            provider::endpoint(url, "custom").unwrap().path,
+            "/nested/v1/chat/completions"
+        );
+        let registration = entry(&base).unwrap();
+        assert_eq!(registration.env_vars, ["SKY_TEST_KEY"]);
+        for name in ["pi", "omp", "dsh", "hermes", "opencode", "command-code"] {
+            let client = NativeClient::parse(name).unwrap();
+            let wire = client.config(entry(&base).unwrap(), true).to_string();
+            assert!(wire.contains("SKY_TEST_KEY") && wire.contains("--session-projects"));
+            assert!(wire.contains("--compact-replies") && !wire.contains(url));
+        }
+        let stored = std::fs::read_to_string(base.join("config.json")).unwrap();
+        for remote in ["https://example.test/v1", "http://example.test/v1"] {
+            opts.values.insert("base-url".into(), vec![remote.into()]);
+            assert!(create_config(&opts).is_err());
+            assert!(parse_text(&stored.replace(url, remote)).is_err());
+        }
+    }
+
+    #[test]
     fn explicit_custom_provider_keeps_its_identity_and_endpoint() {
         for base_url in [
             "http://localhost:9000/v1/",
@@ -1390,7 +1447,7 @@ mod audit_provider_tests {
             assert_eq!(config.base_url, base_url);
         }
         for url in ["https://example.test/v1?x=y", "http://example.test/v1"] {
-            assert!(provider::endpoint(url).is_err());
+            assert!(provider::endpoint(url, "custom").is_err());
         }
     }
 }
