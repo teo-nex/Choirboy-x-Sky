@@ -29,11 +29,13 @@ fn scoped_goal(draft: &crate::sealed::Draft, history: &[JsonValue]) -> Option<St
 }
 
 const EVIDENCE_GUIDANCE: &str = concat!(
-    "Build each field's evidence from scratch. For a calculated value, cite the operands ",
-    "and the rule or amendment that determines the calculation. Exclude background ",
-    "records about the same entity if they only establish another field. ",
-    "For short factual labels use the primary source's exact phrase when compatible ",
-    "with the required format. Check that removing any citation would break the proof."
+    "Before writing, prove each field independently using the fewest sufficient records. ",
+    "For a number, form the equation first. Cite each operand and any rule needed to ",
+    "select or combine them. Test every other citation by hiding that record: if the ",
+    "same equation and its authority still hold, omit it. For example, proof of payment ",
+    "supports payment status but adds nothing to a subtotal established by line items. ",
+    "Keep this review internal. Use the primary source's exact wording for short labels ",
+    "when compatible with the requested format."
 );
 
 fn needs_evidence_guidance(draft: &crate::sealed::Draft) -> bool {
