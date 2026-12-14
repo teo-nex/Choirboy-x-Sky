@@ -58,25 +58,25 @@ On `SUCCEEDED`, inspect the returned `verified_artifact` or open the candidate o
 
 ## Build and install
 
-Download the archive for your OS and the separate `SHA256SUMS` from the public release. The table gives the checksum command for each archive. Match its SHA-256 to the line with the exact archive name before extracting it. Run the install commands below from the extracted directory. Allow at least 5 GiB of free space on the installation volume for runs. [v5 Beta downloads](https://github.com/teo-nex/Sky/releases/tag/v0.1.0-beta.5.0.5) · [Latest release](https://github.com/teo-nex/Sky/releases/latest)
+Download the archive for your OS and the separate `SHA256SUMS` from the public release. The table gives the checksum command for each archive. Match its SHA-256 to the line with the exact archive name before extracting it. Run the install commands below from the extracted directory. Allow at least 5 GiB of free space on the installation volume for runs. [v5 Beta downloads](https://github.com/teo-nex/Sky/releases/tag/v0.1.0-beta.5.0.6) · [Latest release](https://github.com/teo-nex/Sky/releases/latest)
 
 | Platform | Check the downloaded archive |
 | --- | --- |
-| macOS Apple Silicon | `shasum -a 256 sky-native-0.1.0-beta.5.0.5-macos-arm64.tar.gz` |
-| Windows x64, PowerShell | `Get-FileHash -Algorithm SHA256 .\sky-native-0.1.0-beta.5.0.5-windows-x86_64.tar.gz` |
-| Linux x64 | `sha256sum sky-native-0.1.0-beta.5.0.5-linux-x86_64.tar.gz` |
+| macOS Apple Silicon | `shasum -a 256 sky-native-0.1.0-beta.5.0.6-macos-arm64.tar.gz` |
+| Windows x64, PowerShell | `Get-FileHash -Algorithm SHA256 .\sky-native-0.1.0-beta.5.0.6-windows-x86_64.tar.gz` |
+| Linux x64 | `sha256sum sky-native-0.1.0-beta.5.0.6-linux-x86_64.tar.gz` |
 
 On macOS or Linux, install and check the receipt in the same shell.
 
 ```sh
-SKY="$HOME/.sky-native-5.0.5/bin/sky-rs"
-./sky-rs install --prefix "$HOME/.sky-native-5.0.5" && "$SKY" verify
+SKY="$HOME/.sky-native-5.0.6/bin/sky-rs"
+./sky-rs install --prefix "$HOME/.sky-native-5.0.6" && "$SKY" verify
 ```
 
 In Windows PowerShell, keep this session open for setup.
 
 ```powershell
-$prefix = Join-Path $env:USERPROFILE '.sky-native-5.0.5'
+$prefix = Join-Path $env:USERPROFILE '.sky-native-5.0.6'
 $sky = Join-Path $prefix 'bin\sky-rs.exe'
 .\sky-rs.exe install --prefix $prefix
 if ($LASTEXITCODE -eq 0) { & $sky verify }
