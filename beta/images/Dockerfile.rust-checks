@@ -1,0 +1,15 @@
+# Rust 1.90.0, Debian bookworm; multi-architecture official Rust image.
+FROM docker.io/library/rust:1.90.0-bookworm@sha256:3914072ca0c3b8aad871db9169a651ccfce30cf58303e5d6f2db16d1d8a7e58f
+
+# Sky uses a fixed PATH and isolated HOME/CARGO_HOME. Invoke the installed
+# toolchain directly rather than resolving rustup shims at check time.
+RUN set -eu; \
+    rustup component add rustfmt; \
+    toolchain_bin="$(dirname "$(rustup which rustc)")"; \
+    for tool in cargo cargo-fmt rustc rustdoc rustfmt; do \
+        test -x "$toolchain_bin/$tool"; \
+        ln -sfn "$toolchain_bin/$tool" "/usr/local/cargo/bin/$tool"; \
+    done; \
+    test -x /usr/bin/timeout; \
+    test -x /bin/sh; \
+    command -v tar
