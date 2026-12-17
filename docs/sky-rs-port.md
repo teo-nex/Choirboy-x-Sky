@@ -163,6 +163,29 @@ The binding uses the canonical project path. Projects without a binding use the 
 
 If a run reports `RESULT_WRITE_FAILED` or `publication_error`, inspect the receipt, `APPLY-STATUS.json` and the working files before retrying. The edit may already have been applied even though the command exited with an error.
 
+#### Rust formatting checks on NixOS and other Linux hosts
+
+With a Docker-backed Sky installation, build the
+[Rust check image](../beta/images/Dockerfile.rust-checks) from the Sky source
+checkout, then bind it to the workspace from the operator shell:
+
+```sh
+docker build -f beta/images/Dockerfile.rust-checks -t sky-rust-checks:1.90.0 beta/images
+IMAGE_ID="$(docker image inspect --format '{{.Id}}' sky-rust-checks:1.90.0)"
+"$SKY" verify-image --image "$IMAGE_ID" --check "cargo fmt --all -- --check" --check rustfmt
+"$SKY" setup --project "$PROJECT" --image "$IMAGE_ID"
+"$SKY" doctor --project "$PROJECT"
+```
+
+With Podman, use its `build` and `image inspect` commands and the Podman-backed
+Sky installation. Start a fresh MCP session using that installation. The
+formatting check can be submitted as `checks: ["cargo fmt --all -- --check"]`
+in the MCP request; the request does not select a host engine. The image supplies
+Cargo and rustfmt independently of the Nix user profile and supports Edition 2024.
+Adjust the image if your workspace needs a different Rust version or dependencies.
+`verify-image` checks executable presence, not successful formatting; the run
+receipt records the actual result.
+
 ### Local Responses gateway
 
 Use a separate installation of Sky 5.0.5 or newer. Choose `loopback-responses` when the local gateway accepts streaming Responses requests, including function tools, at `POST /v1/responses`. Pass the base URL up to `/v1`. Sky accepts `127.0.0.1`, `localhost` and `[::1]` for this provider. The default gateway and `custom` continue to use Chat Completions.
