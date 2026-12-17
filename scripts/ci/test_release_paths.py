@@ -13,6 +13,16 @@ import release_paths
 
 
 class ReleasePathsTest(unittest.TestCase):
+    def test_external_cargo_directories_are_private(self):
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name).resolve()
+            source = root / "source"
+            env = {"CARGO_TARGET_DIR": str(root / "external target"),
+                   "CARGO_BUILD_BUILD_DIR": "scratch"}
+            prefixes = release_paths.private_prefixes(source, root / "job", source / "target", env)
+            for private in (root / "external target", source / "scratch", source / "target"):
+                self.assertEqual(prefixes[str(private)], "/__sky__/target")
+
     def test_scans_archived_executable_in_tar_and_zip(self):
         with tempfile.TemporaryDirectory() as name:
             folder = Path(name)

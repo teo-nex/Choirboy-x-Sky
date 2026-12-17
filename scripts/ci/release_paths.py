@@ -13,7 +13,9 @@ import zipfile
 def private_prefixes(source, job, target, env):
     roots = ((Path.home(), "home"), (env.get("CARGO_HOME") or Path.home() / ".cargo", "cargo"),
              (env.get("RUSTUP_HOME") or Path.home() / ".rustup", "rustup"),
-             (job, "job"), (source, "source"), (target, "target"))
+             (job, "job"), (source, "source"), (target, "target"),
+             (env.get("CARGO_TARGET_DIR") or target, "target"),
+             (env.get("CARGO_BUILD_BUILD_DIR") or target, "target"))
     paths = {}
     for value, name in roots:
         path = (source / Path(value).expanduser()).absolute()

@@ -12,6 +12,9 @@ import tomllib
 
 # Pinned archive checksums from previous release manifests.
 ARCHIVES = {
+    "sky-native-0.1.0-beta.5.0.6-linux-x86_64.tar.gz": "951174938c8ae0fd7c639288d1e525c44c128ad28ded2afc3aafbe5c07ae7355",
+    "sky-native-0.1.0-beta.5.0.6-macos-arm64.tar.gz": "9682ecbd49ce9b8b35a0a1b836a31390eb7004c3cb8c4daf53267efc377fc84f",
+    "sky-native-0.1.0-beta.5.0.6-windows-x86_64.tar.gz": "8974addf4150fd150b246658e0cfc34ba259a771c6721d906e6257d080732aac",
     "sky-native-0.1.0-beta.5.0.5-linux-x86_64.tar.gz": "8feaa0cbb0450dc8c87c6f91a55c04a24f413dc4293e84917b89225db5d3bb5b",
     "sky-native-0.1.0-beta.5.0.5-macos-arm64.tar.gz": "b400342114ecd4f7b1aff39140e8130dcab626e8cc8ead48d4e61f90aa438bc8",
     "sky-native-0.1.0-beta.5.0.5-windows-x86_64.tar.gz": "9439ffb2ae9f56bbacd7f5943e727dff56056a56e913ef4c026a82252816f8a6",
