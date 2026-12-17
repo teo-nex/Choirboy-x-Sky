@@ -177,8 +177,20 @@ IMAGE_ID="$(docker image inspect --format '{{.Id}}' sky-rust-checks:1.90.0)"
 "$SKY" doctor --project "$PROJECT"
 ```
 
-With Podman, use its `build` and `image inspect` commands and the Podman-backed
-Sky installation. Start a fresh MCP session using that installation. The
+For a Podman-backed installation, build and inspect the same image with Podman.
+Podman may return the raw image ID. Normalize the prefix before passing it to Sky.
+
+```sh
+podman build -f beta/images/Dockerfile.rust-checks -t localhost/sky-rust-checks:1.90.0 beta/images
+RAW_ID="$(podman image inspect --format '{{.Id}}' localhost/sky-rust-checks:1.90.0)"
+IMAGE_ID="sha256:${RAW_ID#sha256:}"
+"$SKY" verify-image --image "$IMAGE_ID" --check "cargo fmt --all -- --check" --check rustfmt
+"$SKY" setup --project "$PROJECT" --image "$IMAGE_ID"
+"$SKY" doctor --project "$PROJECT"
+```
+
+Start a fresh MCP session using that installation. Include the workspace and
+member manifests and the relevant Rust sources in the task scope. The
 formatting check can be submitted as `checks: ["cargo fmt --all -- --check"]`
 in the MCP request; the request does not select a host engine. The image supplies
 Cargo and rustfmt independently of the Nix user profile and supports Edition 2024.
@@ -282,9 +294,11 @@ For a read-only input containing a NUL byte or invalid UTF-8, the worker's `code
 
 ## ChatGPT cache diagnostics
 
-With ChatGPT sign-in or `loopback-responses`, read the run's `events.jsonl`. Each `responses_prefix` event reports the matching leading input items and their serialized size compared with the preceding request. Each `responses_usage` records the token counts the provider returned. Only the provider's cached-input count measures a cache hit. Compare the first and subsequent turns separately, and record the worker model and provider. In 4.8.7, `model_unchanged` in the prefix event identifies whether the model stayed the same. A change of model excludes model-specific response IDs and encrypted reasoning from local replay. Budget the first call to the new model at its uncached input rate until its receipt reports a hit. An absent count is unknown. The direct Responses adapter uses automatic cache routing by default. For direct ChatGPT only, an operator can supply `SKY_PROMPT_CACHE_KEY` to group requests explicitly. Prefix diagnostics contain counts and flags and omit message bodies and key values.
+With ChatGPT sign-in or `loopback-responses`, read the run's `events.jsonl`. Each `responses_prefix` event reports the matching leading input items and their serialized size compared with the preceding request. Each `responses_usage` records the token counts the provider returned. Only the provider's cached-input count measures a cache hit. Compare the first and subsequent turns separately, and record the worker model and provider. In 4.8.7, `model_unchanged` in the prefix event identifies whether the model stayed the same. A change of model excludes model-specific response IDs and encrypted reasoning from local replay. Budget the first call to the new model at its uncached input rate until its receipt reports a hit. An absent count is unknown. In 5.0.7, direct ChatGPT workers use a random key per worker and credential by default. An operator can supply `SKY_PROMPT_CACHE_KEY` to group direct requests explicitly. Gateway session IDs remain independent. Prefix diagnostics contain counts and flags and omit message bodies and key values.
 
-For a ChatGPT worker with a stable prefix and at least 1,024 previously reported input tokens, two consecutive reported zero reads trigger a bounded recovery attempt if the server provided a turn-routing token. Sky echoes that token on the next ordinary tool round trips. Two further consecutive misses suppress the attempt for the rest of that user turn. A new task, model or credential resets routing state. No additional inference requests are made. `turn_state_sent` and `turn_state_available` are booleans. Use `previous_input_is_prefix` to distinguish a changed request from a provider miss on a reusable prefix.
+A completed response can supply a routing hint for the next strict extension of the same input. A different user turn, prefix, model, tools, reasoning settings or credential discards the hint. After two consecutive reported zero reads on comparable requests with at least 1,024 previous input tokens, direct ChatGPT requests run without the hint for two turns before trying a newly supplied one. The local Responses gateway keeps hints disabled for the remainder of that user turn after two misses. No extra inference requests warm the cache. Use `turn_state_sent`, `turn_state_available` and `previous_input_is_prefix` to diagnose reuse. Cache hits remain provider-dependent.
+
+For direct ChatGPT and `loopback-responses`, Sky can retry a rejected HTTP 429 once when a single `Retry-After` header specifies 0–5 whole seconds and the original deadline leaves more than five seconds after waiting. The minimum delay is one second. A `responses_retry` event identifies the logical request and delay. Missing, ambiguous, date-based or longer delays stop immediately. Interrupted streams and quota errors inside an HTTP 200 stream are terminal.
 
 Per-run receipts include reported cache writes and their 30-minute and 12-hour breakdown when available. `known_tokens` can recover usage from the event stream after an interrupted worker. A missing counter stays unknown. Input includes cached tokens. For the cost of a delegated task, add the parent client's usage at its own model rates. [Разбор квитанции и стоимости](RUN-DIAGNOSTICS.ru.md)
 

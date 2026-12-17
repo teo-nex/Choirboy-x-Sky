@@ -6,6 +6,8 @@ Sky lets an agent delegate a coding task with a list of files it can change and 
 
 **New in v5** — keep the project and its dependencies on a Linux server. Your agent can run on a Mac, select a named SSH target and review the result without a local clone. The server controls file access, checks and job limits.
 
+**5.0.7 candidate** · MCP workers get one chance to finish after a text-only stop. The [Responses adapter](docs/sky-rs-port.md#chatgpt-cache-diagnostics) reuses a worker key and handles short rate limits. A [Rust check image](docs/sky-rs-port.md#rust-formatting-checks-on-nixos-and-other-linux-hosts) supports Edition 2024. The download links below still point to 5.0.6.
+
 **New in 5.0.6** · Sky caches read history across turns and compacts repeated reads without copying the entire history. Thanks to [tohumi](https://github.com/teo-nex/Sky/pull/89).
 
 **New in 5.0.5** · [Antigravity](docs/ANTIGRAVITY-TEST.ru.md) now supports Windows x64. Use `--engine host` for built-in file checks only, or Docker Desktop for external checks. Sky passes `useG1Credits=false` on every task and rejects an explicit opt-in. Live billing remains unverified.
