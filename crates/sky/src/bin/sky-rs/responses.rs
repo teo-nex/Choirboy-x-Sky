@@ -17,6 +17,7 @@ struct Endpoint<'a> {
     transport: super::net::Transport,
     url: &'a super::net::Url,
     key: &'a str,
+    trace: Option<&'a Path>,
 }
 
 struct RequestPrefix {
@@ -459,9 +460,7 @@ impl Conversation {
         // Each bridge owns one worker. Never turn a process-wide prompt key
         // into a shared gateway session ID. Credential rotation resets both.
         if !self.loopback_responses {
-            let mut bytes = [0; 16];
-            sky::secutil::fill_random(&mut bytes).map_err(|_| 500u16)?;
-            self.cache_key = Some(sky::sha256::hex(&bytes));
+            self.cache_key = None;
             self.loopback_responses = true;
         }
         self.dispatch(url, key, &worker, deadline, trace)
@@ -475,6 +474,13 @@ impl Conversation {
         deadline: Instant,
         trace: Option<&Path>,
     ) -> Result<(u16, Vec<u8>), u16> {
+        // Direct ChatGPT sessions may be grouped explicitly by the operator.
+        // Otherwise scope a random key to this worker and credential.
+        if self.cache_key.is_none() {
+            let mut bytes = [0; 16];
+            sky::secutil::fill_random(&mut bytes).map_err(|_| 500u16)?;
+            self.cache_key = Some(sky::sha256::hex(&bytes));
+        }
         let (request, history) = self.request(worker)?;
         let data = json::stringify(&request).into_bytes();
         if data.len() > MAX_WIRE {
@@ -528,8 +534,15 @@ impl Conversation {
     }
 
     fn observe_cache(&mut self, comparable: bool, usage: &sky::usage::Counts) {
-        // Cold starts, small prefixes, unknown counters and completed cache reads
-        // never justify intervening in the provider's automatic routing.
+        // After two misses, allow two unpinned direct requests before
+        // trying a newly issued hint. Never reuse the unsuccessful one.
+        if !self.loopback_responses && self.affinity == Affinity::Suppressed {
+            self.misses = 0;
+            self.previous_input_tokens = usage.input;
+            self.affinity = Affinity::Automatic;
+            self.turn_state = None;
+            return;
+        }
         let warm = comparable && self.previous_input_tokens.is_some_and(|v| v >= 1024);
         self.previous_input_tokens = usage.input;
         if !warm
@@ -540,12 +553,13 @@ impl Conversation {
             self.misses = 0;
             return;
         }
+        if self.affinity != Affinity::Trying {
+            return;
+        }
         self.misses = self.misses.saturating_add(1);
-        if self.misses >= 2 && self.turn_state.is_some() {
-            self.affinity = match self.affinity {
-                Affinity::Automatic => Affinity::Trying,
-                Affinity::Trying | Affinity::Suppressed => Affinity::Suppressed,
-            };
+        if self.misses >= 2 {
+            self.affinity = Affinity::Suppressed;
+            self.turn_state = None;
             self.misses = 0;
         }
     }
@@ -588,7 +602,7 @@ impl Conversation {
                 && p.tools == tools
                 && p.reasoning == reasoning
         });
-        if !comparable || (self.loopback_responses && matching == items.len()) {
+        if !comparable || matching == items.len() {
             self.reset_affinity();
         }
         if let Some(trace) = trace {
@@ -690,6 +704,7 @@ impl Conversation {
                 transport,
                 url,
                 key,
+                trace,
             },
             data,
             history,
@@ -698,13 +713,8 @@ impl Conversation {
         );
         if matches!(reply, Ok((200, _))) {
             self.observe_cache(comparable, &usage);
-            // The local Responses gateway forwards provider-issued turn hints.
-            // Reuse a completed turn immediately. bind_turn and record_prefix
-            // discard the hint before a different turn, credential or prefix.
-            if self.loopback_responses
-                && self.turn_state.is_some()
-                && self.affinity == Affinity::Automatic
-            {
+            // Only completed turns can supply hints for a strict continuation.
+            if self.turn_state.is_some() && self.affinity == Affinity::Automatic {
                 self.affinity = Affinity::Trying;
             }
         } else {
@@ -747,6 +757,7 @@ impl Conversation {
             transport,
             url,
             key,
+            trace,
         }: Endpoint<'_>,
         data: &[u8],
         history: Context,
@@ -772,6 +783,36 @@ impl Conversation {
             transport, "POST", url, &headers, data, deadline, MAX_WIRE,
         )
         .map_err(|e| e.status())?;
+        // An explicit short HTTP rejection is the only post-dispatch retry.
+        // Never replay an interrupted POST, SSE error or quota event.
+        if let Some(seconds @ 0..=5) = response.retry_after_seconds() {
+            let delay = Duration::from_secs(seconds.max(1));
+            if deadline.saturating_duration_since(Instant::now()) > delay + MIN_RETRY_HEADROOM {
+                drop(response);
+                if let Some(path) = trace {
+                    use super::util::n;
+                    super::runner::run_event(
+                        path,
+                        "responses_retry",
+                        vec![
+                            ("request", n(self.dispatches)),
+                            ("status", n(429)),
+                            ("delay_ms", n(delay.as_millis() as u64)),
+                        ],
+                    );
+                }
+                std::thread::sleep(delay);
+                if deadline.saturating_duration_since(Instant::now()) <= MIN_RETRY_HEADROOM {
+                    return Err(429);
+                }
+                let transport =
+                    super::net::connect_for_request(url, deadline).map_err(|e| e.status())?;
+                response = super::net::exchange_connected(
+                    transport, "POST", url, &headers, data, deadline, MAX_WIRE,
+                )
+                .map_err(|e| e.status())?;
+            }
+        }
         if response.status != 200 {
             return Err(response.status);
         }
@@ -1090,8 +1131,9 @@ mod audit_request_tests {
     }
 
     #[test]
-    fn hits_unknown_estimates_and_small_prefixes_do_not_enable_affinity() {
+    fn hits_unknown_estimates_and_small_prefixes_do_not_suppress_affinity() {
         let mut adapter = Conversation {
+            affinity: Affinity::Trying,
             turn_state: Some("test".into()),
             ..Conversation::default()
         };
@@ -1106,16 +1148,13 @@ mod audit_request_tests {
             r#"{"input_tokens":3000,"cached_input_tokens":2048}"#,
         ] {
             adapter.observe_cache(true, &sky::usage::Counts::from_provider(&parse(raw)));
-            assert!(adapter.affinity == Affinity::Automatic);
+            assert!(adapter.affinity == Affinity::Trying);
         }
     }
 
     #[test]
     fn only_a_continuation_replays_the_first_server_routing_token() {
-        check_routing_headers(
-            false,
-            [false, false, false, true, true, false, false, false],
-        );
+        check_routing_headers(false, [false, true, true, false, false, true, false, false]);
     }
 
     #[test]
@@ -1152,21 +1191,19 @@ mod audit_request_tests {
                     .iter()
                     .find(|(k, _)| k == "session_id")
                     .map(|(_, v)| std::str::from_utf8(v).unwrap());
-                if gateway {
+                {
                     let request = parse(std::str::from_utf8(&head.rest).unwrap());
                     let key = request
                         .get("prompt_cache_key")
                         .and_then(JsonValue::as_str)
                         .unwrap();
-                    assert_eq!(id, Some(key));
+                    assert_eq!(id, gateway.then_some(key));
                     assert_eq!(key.len(), 64);
                     match index {
                         0 => session = Some(key.to_owned()),
-                        7 => assert_ne!(session.as_deref(), id),
-                        _ => assert_eq!(session.as_deref(), id),
+                        7 => assert_ne!(session.as_deref(), Some(key)),
+                        _ => assert_eq!(session.as_deref(), Some(key)),
                     }
-                } else {
-                    assert!(id.is_none());
                 }
                 let next = if expected.is_some() {
                     "ignored-rotation"
@@ -1185,7 +1222,10 @@ mod audit_request_tests {
         let temp = super::super::util::TempDir::new().unwrap();
         let trace = temp.path().join("events.jsonl");
         std::fs::File::create(&trace).unwrap();
-        let mut adapter = Conversation::default();
+        let mut adapter = Conversation {
+            cache_key: None,
+            ..Conversation::default()
+        };
         let mut messages = vec![parse(r#"{"role":"user","content":"first task"}"#)];
         for step in 0..8 {
             let key = if step == 7 {
@@ -1210,17 +1250,13 @@ mod audit_request_tests {
                     .unwrap();
             } else {
                 adapter.bind_credential(key);
-                let (request, history) = adapter.request(&input).unwrap();
-                let wire = json::stringify(&request);
+                if step == 7 {
+                    // A fresh credential may restore an operator override.
+                    assert_eq!(adapter.cache_key, Conversation::default().cache_key);
+                    adapter.cache_key = None;
+                }
                 adapter
-                    .send(
-                        &url,
-                        key,
-                        (&request, wire.as_bytes()),
-                        history,
-                        deadline,
-                        Some(&trace),
-                    )
+                    .dispatch(&url, key, &input, deadline, Some(&trace))
                     .unwrap();
             }
             messages.push(parse(r#"{"role":"assistant","content":"working"}"#));
@@ -1426,7 +1462,71 @@ mod audit_request_tests {
     }
 
     #[test]
-    fn every_dispatched_failure_is_terminal_and_usage_is_private() {
+    fn retries_one_short_http_429_within_the_original_deadline() {
+        use std::{io::Write, net::TcpListener, thread};
+        let refusal = "HTTP/1.1 429 Rate Limited\r\nRetry-After: 0\r\nContent-Length: 0\r\n\r\n";
+        let long = "HTTP/1.1 429 Rate Limited\r\nRetry-After: 6\r\nContent-Length: 0\r\n\r\n";
+        let body = "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[]}}\n\n";
+        let ok = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        for (replies, budget, expected) in [
+            (vec![refusal, ok.as_str()], 10, 200),
+            (vec![refusal, refusal], 10, 429),
+            (vec![refusal], 5, 429),
+            (vec![long], 20, 429),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = super::super::net::parse_url(&format!(
+                "http://{}/",
+                listener.local_addr().unwrap()
+            ))
+            .unwrap();
+            let attempts = replies.len();
+            let replies: Vec<_> = replies.into_iter().map(str::to_owned).collect();
+            let peer = thread::spawn(move || {
+                let mut previous = None;
+                for reply in replies {
+                    let (mut socket, _) = listener.accept().unwrap();
+                    socket
+                        .set_read_timeout(Some(Duration::from_secs(3)))
+                        .unwrap();
+                    let head = read_fixture_request(&mut socket);
+                    if let Some(first) = previous {
+                        assert_eq!(head.rest, first);
+                    }
+                    previous = Some(head.rest);
+                    socket.write_all(reply.as_bytes()).unwrap();
+                }
+            });
+            let dir = super::super::util::TempDir::new().unwrap();
+            let trace = dir.path().join("events.jsonl");
+            std::fs::write(&trace, b"").unwrap();
+            let mut adapter = Conversation {
+                cache_key: Some("explicit-private-key".into()),
+                ..Conversation::default()
+            };
+            let task = worker(vec![parse(r#"{"role":"user","content":"fixture"}"#)]);
+            let reply = adapter.dispatch(
+                &url,
+                "fixture",
+                &task,
+                Instant::now() + Duration::from_secs(budget),
+                Some(&trace),
+            );
+            assert_eq!(reply.map(|v| v.0).unwrap_or_else(|status| status), expected);
+            peer.join().unwrap();
+            let log = std::fs::read_to_string(trace).unwrap();
+            assert_eq!(log.matches("responses_retry").count(), attempts - 1);
+            assert_eq!(log.matches("responses_usage").count(), 1);
+            assert!(!log.contains("explicit-private-key"));
+            assert_eq!(adapter.cache_key.as_deref(), Some("explicit-private-key"));
+        }
+    }
+
+    #[test]
+    fn ambiguous_failures_and_quota_events_are_terminal_and_usage_is_private() {
         use std::{io::Write, net::TcpListener, sync::mpsc, thread};
         let incomplete = "data: {\"type\":\"response.created\"}\n\n";
         let failure = r#"data: {"type":"response.failed","response":{"error":{"code":"subscription_sharing_usage_limit_exceeded"},"usage":{"input_tokens":2048,"input_tokens_details":{"cached_tokens":1152},"output_tokens":10,"fixture-private-field":"never-log"}}}
@@ -1448,6 +1548,7 @@ mod audit_request_tests {
         };
         let mut messages = vec![parse(r#"{"role":"user","content":"private-prompt-text"}"#)];
         for (wire, code) in [
+            (refused(429), 429u16),
             (refused(502), 502u16),
             (refused(503), 503),
             (refused(504), 504),
@@ -1517,7 +1618,7 @@ mod audit_request_tests {
             assert!(!log.contains(secret));
         }
         let rows: Vec<_> = log.lines().map(parse).collect();
-        assert_eq!(rows.len(), 12);
+        assert_eq!(rows.len(), 14);
         assert_eq!(rows[0].get("previous_input_items"), Some(&JsonValue::Null));
         assert_eq!(
             rows[2].get("matching_input_items").unwrap().as_u64(),
@@ -1549,9 +1650,9 @@ mod audit_request_tests {
         );
         assert_eq!(rows[1].get("input_tokens"), Some(&JsonValue::Null));
         assert_eq!(
-            rows[11].get("cached_input_tokens").unwrap().as_u64(),
+            rows[13].get("cached_input_tokens").unwrap().as_u64(),
             Some(1152)
         );
-        assert_eq!(rows[11].get("status").unwrap().as_u64(), Some(429));
+        assert_eq!(rows[13].get("status").unwrap().as_u64(), Some(429));
     }
 }

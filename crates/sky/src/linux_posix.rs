@@ -10,11 +10,11 @@ compile_error!(
     "The v351 Linux ABI backend is qualified only for x86_64 and aarch64; other Linux architectures require explicit ABI validation."
 );
 
-use rustix::fs::{OFlags, RenameFlags, renameat_with};
+use rustix::fs::OFlags;
 use std::ffi::{CStr, CString, c_char, c_int};
 use std::fs::File;
 use std::io;
-use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, IntoRawFd};
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
 use std::path::{Component, Path};
 
 pub(crate) const O_RDONLY: c_int = OFlags::RDONLY.bits() as c_int;

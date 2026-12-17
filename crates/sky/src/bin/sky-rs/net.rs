@@ -633,6 +633,10 @@ pub struct Response {
 }
 
 impl Response {
+    pub fn retry_after_seconds(&self) -> Option<u64> {
+        self.decoder.retry_after_seconds()
+    }
+
     pub fn codex_turn_state(&self) -> Option<&str> {
         self.decoder.codex_turn_state()
     }
