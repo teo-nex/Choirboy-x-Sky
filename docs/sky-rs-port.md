@@ -269,7 +269,11 @@ Per-run receipts include reported cache writes and their 30-minute and 12-hour b
 
 ### Delegate a task through MCP
 
-Codex registration also sets a 120-second default for Code Mode `exec` calls when the target profile enables `code_mode` or `code_mode_only` and has no explicit wait. This affects all Code Mode cells in that profile. It does not enable Code Mode. Explicit cell directives still win. The setting is read by a new Codex process, including an inner app-server that loads this profile. An independent client with its own configuration controls its own timer. Uninstall removes an unchanged Sky-managed default.
+Codex registration also sets a 300-second default for Code Mode `exec` calls when the target profile enables `code_mode` or `code_mode_only` and has no explicit wait. Re-registering upgrades an unchanged 120-second default only when the previous Sky receipt identifies it as managed. This affects all Code Mode cells in that profile. It does not enable Code Mode. Explicit cell directives still win. The setting is read by a new Codex process, including an inner app-server that loads this profile. An independent client with its own configuration controls its own timer. Uninstall removes an unchanged Sky-managed default.
+
+If the client yields early, resume the same cell with `functions.wait`. Avoid a second delegation. The timer controls when the client returns control, independently of the worker deadline.
+
+On a text-only stop before submission, an ordinary MCP worker receives one reminder in the same workspace within the original time, context, turn and tool limits. Another text-only stop yields `INCOMPLETE_SUBMISSION`. Delivery still requires an explicit completion and successful checks. Plain CLI `run`, workspace reports and parent review retain their own completion rules.
 
 After `doctor` succeeds, run `agent-config --codex` and open your project in a new Codex session. For another stdio MCP client, run `agent-config` and copy the returned `mcp.command`, `mcp.args` and applicable environment and timeout settings. This shared registration serves the project named in each request.
 

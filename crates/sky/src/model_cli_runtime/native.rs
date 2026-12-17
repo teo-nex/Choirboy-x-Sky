@@ -197,6 +197,7 @@ fn run_native_inner(
             // model_loop::run exactly once
             ui_runtime_install_adapters(&mut tools, ui_adapters)?;
 
+            let submission = request.submission(state);
             let outcome = model_loop::run_with_submission(
                 &client,
                 request.messages,
@@ -204,10 +205,7 @@ fn run_native_inner(
                 request.limits,
                 deadline,
                 &cancelled_flag,
-                model_loop::Submission::new(
-                    request.parent_feedback.then_some(state),
-                    request.require_report,
-                ),
+                submission,
             );
 
             let tools_used = tools.used();

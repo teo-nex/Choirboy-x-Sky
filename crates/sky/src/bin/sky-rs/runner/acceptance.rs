@@ -94,8 +94,9 @@ impl Run<'_> {
             checks_exceeded = timed_out_checks(response, &docs.check_ids);
             if checks_exceeded.is_empty() {
                 status = Some("INCOMPLETE_SUBMISSION");
-                if error.is_none() {
-                    error = Some(if failed_submission_tool(response) {
+                let failed_tool = failed_submission_tool(response);
+                if error.is_none() || failed_tool {
+                    error = Some(if failed_tool {
                         "INCOMPLETE_SUBMISSION: a tool failed in the last submission turn. Resolve the failure and retry code_verify with complete:true.".into()
                     } else {
                         "INCOMPLETE_SUBMISSION: no successful final verification was recorded. Resolve any remaining issues and retry code_verify with complete:true.".into()

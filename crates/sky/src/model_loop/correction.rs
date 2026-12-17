@@ -46,6 +46,7 @@ impl Session<'_> {
         let (reminder, limit) = match self.submission {
             Submission::Optional => return Ok(Next::Complete),
             Submission::Parent(_) => (PARENT_REMINDER, 2),
+            Submission::Delegation => (DELEGATION_REMINDER, 1),
             Submission::WorkspaceReport => (REPORT_REMINDER, 1),
         };
         if self.corrections.incomplete >= limit {

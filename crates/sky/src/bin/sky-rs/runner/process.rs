@@ -32,6 +32,10 @@ impl Run<'_> {
         let mut request = contract::request_with_context(task_text, max_context_bytes);
         if opts.one("workspace-report").is_some() {
             util::set_field(&mut request, "require_report", JsonValue::Bool(true));
+        } else if opts.one("mcp-input-policy").is_some()
+            && opts.one("parent-feedback-control").is_none()
+        {
+            util::set_field(&mut request, "require_submission", JsonValue::Bool(true));
         }
         if let Some(control) = opts.one("parent-feedback-control") {
             if !cfg!(feature = "study-parent-feedback") {

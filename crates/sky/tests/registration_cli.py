@@ -124,16 +124,16 @@ with tempfile.TemporaryDirectory() as tmp:
     # Code Mode decides when to yield before a dynamic tool can answer.
     # Re-registration upgrades profiles with an existing MCP entry as well.
     modes = [
-        ('[features.code_mode]\nenabled = true\nexperimental_show_cell_overhead = true\n', 120000),
-        ('[features]\ncode_mode = true # operator\n', 120000),
-        ('features = { code_mode = { enabled = true } }\n', 120000),
+        ('[features.code_mode]\nenabled = true\nexperimental_show_cell_overhead = true\n', 300000),
+        ('[features]\ncode_mode = true # operator\n', 300000),
+        ('features = { code_mode = { enabled = true } }\n', 300000),
         ('[features]\ncode_mode = false\n', None),
         ('[features.code_mode]\nenabled = false\n', None),
         ('[features.code_mode]\nenabled = true\ndefault_exec_yield_time_ms = 9000\n', 9000),
         ('[features.code_mode]\nenabled = true\ndefault_exec_yield_time_ms = 120000\n', 120000),
-        ('[features]\r\ncode_mode_only = true\r\n', 120000),
-        ('[features]\r\ncode_mode = true # operator', 120000),
-        ('[features]\ncode_mode_only = true\n[features.code_mode]\nexperimental_show_cell_overhead = true\n', 120000),
+        ('[features]\r\ncode_mode_only = true\r\n', 300000),
+        ('[features]\r\ncode_mode = true # operator', 300000),
+        ('[features]\ncode_mode_only = true\n[features.code_mode]\nexperimental_show_cell_overhead = true\n', 300000),
     ]
     cleanups = []
     for index, (seed, expected_wait) in enumerate(modes):
@@ -148,13 +148,23 @@ with tempfile.TemporaryDirectory() as tmp:
         assert registered == config.read_bytes()
         mode = tomllib.loads(registered.decode())["features"]["code_mode"]
         assert (mode.get("default_exec_yield_time_ms") if isinstance(mode, dict) else None) == expected_wait, mode
+        if index == 1:
+            # Simulate the legacy installer, then upgrade and restore its boolean on uninstall.
+            record = next(f for f in (base / "codex-registrations").glob("*.json")
+                          if Path(json.loads(f.read_text())["path"]) == config.resolve())
+            data = json.loads(record.read_text())
+            data["wait_origin"] = "bool"
+            record.write_text(json.dumps(data))
+            config.write_bytes(registered.replace(b"300000", b"120000"))
+            cli(outer, home, *register)
+            assert config.read_bytes() == registered
         cleanups.append((config, seed))
     edited = root / "changed yield"
     edited.mkdir()
     edited_config = edited / "config.toml"
     edited_config.write_text(modes[0][0])
     cli(outer, edited, *register)
-    edited_config.write_text(edited_config.read_text().replace("120000", "25000"))
+    edited_config.write_text(edited_config.read_text().replace("300000", "25000"))
 
     second = root / "second profile"
     second.mkdir()

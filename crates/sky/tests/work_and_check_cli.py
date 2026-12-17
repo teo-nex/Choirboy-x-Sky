@@ -95,6 +95,31 @@ def exercise(binary, root, provider):
     assert plain["error_code"] == "INCOMPLETE_SUBMISSION" and provider.script == [verify]
     print("work recovered once, bounded repeated stops, preserved plain run behavior", flush=True)
 
+    # Run the same worker request as MCP without an external model or Docker.
+    policy = root / "policy.json"
+    policy.write_bytes(b'{"scoped_inputs":["TASK.md"]}')
+    delegated = [*run, "--mcp-input-policy", policy, "--mcp-input-policy-sha256",
+                 hashlib.sha256(policy.read_bytes()).hexdigest(), "--task", "Create new.md",
+                 "--create", "new.md", "--check", "sky-file-check sha256 new.md " +
+                 hashlib.sha256(b"OK").hexdigest()]
+    read = ("read", {"path": "TASK.md"})
+    write = ("create", {"path": "new.md", "content": "OK"})
+    fused = ("create", dict(write[1], complete=True))
+    for steps in ([read, progress, fused], [write, progress, verify]):
+        provider.script = steps.copy()
+        result = cli(*delegated)
+        assert not provider.script and result["ok"] and result["submitted"]
+        assert Path(result["candidate"], "new.md").read_bytes() == b"OK"
+        assert not (project / "new.md").exists()
+        assert result["worker_telemetry"]["measured_requests"] == len(steps)
+    bad = ("create", dict(fused[1], content="wrong"))
+    for steps in ([progress, progress], [bad, progress, progress]):
+        provider.script = [*steps, verify]
+        result = cli(*delegated, expected=1)
+        assert provider.script == [verify] and result["error_code"] == "INCOMPLETE_SUBMISSION", result
+        assert not result["submitted"] and not (project / "new.md").exists()
+    print("MCP recovers once and never submits failed checks or repeated text", flush=True)
+
     original = (project / "answer.md").read_bytes()
     digest = hashlib.sha256(original).hexdigest()
     provider.script = [

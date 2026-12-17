@@ -293,25 +293,22 @@ fn record_profile(
     env_vars: &[String],
     created: bool,
     wait_origin: Option<&str>,
+    old: Option<(JsonValue, String)>,
 ) -> Result<(), String> {
     let folder = base.join(RECORD_DIR);
     util::ensure_dir(&folder, 0o700)?;
     let dest = folder.join(record_name(path)?);
-    let old = util::read_operator_file(&dest, MAX_CONFIG_BYTES)?;
     let mut created = created;
     let mut wait_origin = wait_origin.map(str::to_owned);
-    if let Some((bytes, _)) = &old {
-        let record = util::parse_json(
-            std::str::from_utf8(bytes).map_err(|_| "Invalid Codex registration receipt")?,
-        )?;
-        if util::get_str(&record, "path") != path.to_str() {
+    if let Some((record, _)) = &old {
+        if util::get_str(record, "path") != path.to_str() {
             return Err("Mismatched Codex registration receipt".into());
         }
         created = record
             .get("created")
             .and_then(JsonValue::as_bool)
             .ok_or("Invalid Codex receipt")?;
-        let previous = util::get_str(&record, "wait_origin");
+        let previous = util::get_str(record, "wait_origin");
         wait_origin = wait_origin.or_else(|| previous.map(str::to_owned));
         if wait_origin.as_deref() == previous
             && record.get("env_vars") == Some(&util::strings(env_vars))
@@ -331,7 +328,7 @@ fn record_profile(
             wait_origin.map(util::s).unwrap_or(JsonValue::Null),
         ),
     ]);
-    let hash = old.as_ref().map(|(bytes, _)| sky::sha256::hex(bytes));
+    let hash = old.map(|(_, hash)| hash);
     util::write_operator_file(
         &dest,
         record.to_string().as_bytes(),
@@ -361,7 +358,22 @@ fn configure_profile(
         .unwrap_or_default();
     let text = std::str::from_utf8(original).map_err(|_| "Invalid Codex configuration")?;
     let mut doc = parse(text)?;
-    let wait_origin = codex_wait::install(&mut doc);
+    let receipt = util::read_operator_file(
+        &base.join(RECORD_DIR).join(record_name(&path)?),
+        MAX_CONFIG_BYTES,
+    )?;
+    let receipt = receipt
+        .map(|(bytes, _)| {
+            util::parse_json(
+                std::str::from_utf8(&bytes).map_err(|_| "Invalid Codex registration receipt")?,
+            )
+            .map(|r| (r, sky::sha256::hex(&bytes)))
+        })
+        .transpose()?;
+    let origin = receipt
+        .as_ref()
+        .and_then(|(r, _)| util::get_str(r, "wait_origin"));
+    let wait_origin = codex_wait::install(&mut doc, origin);
     let managed = wait_origin.map(|_| codex_wait::render(&doc, text).into_bytes());
     let wanted_doc = parse(addition)?;
     let wanted = sky_entry(&wanted_doc)?
@@ -392,7 +404,7 @@ fn configure_profile(
     };
     // Persist the intended cleanup before publishing anything outside the
     // installation. A retry or uninstall can recover an interrupted write.
-    record_profile(base, &path, env_vars, old.is_none(), wait_origin)?;
+    record_profile(base, &path, env_vars, old.is_none(), wait_origin, receipt)?;
     if let Some(bytes) = update {
         let expected = old.as_ref().map(|(bytes, _)| sky::sha256::hex(bytes));
         util::write_operator_file(&path, &bytes, expected.as_deref(), MAX_CONFIG_BYTES, 0o600)?;

@@ -76,24 +76,15 @@ pub fn run_with_feedback(
         limits,
         deadline,
         cancel,
-        Submission::new(feedback_state, false),
+        feedback_state.map_or(Submission::Optional, Submission::Parent),
     )
 }
 
 pub(crate) enum Submission<'a> {
     Optional,
     WorkspaceReport,
+    Delegation,
     Parent(&'a std::path::Path),
-}
-
-impl<'a> Submission<'a> {
-    pub(crate) fn new(parent: Option<&'a std::path::Path>, require_report: bool) -> Self {
-        match parent {
-            Some(state) => Self::Parent(state),
-            None if require_report => Self::WorkspaceReport,
-            None => Self::Optional,
-        }
-    }
 }
 
 mod correction;

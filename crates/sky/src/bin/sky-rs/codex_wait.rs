@@ -3,7 +3,8 @@
 //! during registration, without enabling Code Mode or overriding a choice.
 use toml_edit::{DocumentMut, InlineTable, Item, Value};
 
-const WAIT_MS: i64 = 120_000;
+const LEGACY_MS: i64 = 120_000;
+const WAIT_MS: i64 = 300_000;
 const KEY: &str = "default_exec_yield_time_ms";
 
 fn replace(item: &mut Item, mut value: Value) {
@@ -15,7 +16,7 @@ fn replace(item: &mut Item, mut value: Value) {
 
 /// Return the original representation only when Sky added the setting.
 /// Save this in the installation receipt, never in the user's TOML.
-pub(super) fn install(doc: &mut DocumentMut) -> Option<&'static str> {
+pub(super) fn install(doc: &mut DocumentMut, previous: Option<&str>) -> Option<&'static str> {
     let features = doc.get_mut("features")?.as_table_like_mut()?;
     // Code Mode Only also exposes exec even without a code_mode flag.
     let only = features.get("code_mode_only").and_then(Item::as_bool) == Some(true);
@@ -23,7 +24,7 @@ pub(super) fn install(doc: &mut DocumentMut) -> Option<&'static str> {
         let mut table = InlineTable::new();
         table.insert(KEY, WAIT_MS.into());
         features.insert("code_mode", toml_edit::value(table));
-        return Some("absent");
+        return Some("300000:absent");
     }
     let item = features.get_mut("code_mode")?;
     if item.as_bool() == Some(true) {
@@ -31,17 +32,35 @@ pub(super) fn install(doc: &mut DocumentMut) -> Option<&'static str> {
         table.insert("enabled", true.into());
         table.insert(KEY, WAIT_MS.into());
         replace(item, Value::InlineTable(table));
-        return Some("bool");
+        return Some("300000:bool");
     }
     let table = item.as_table_like_mut()?;
-    if !table.get("enabled").and_then(Item::as_bool).unwrap_or(only) || table.contains_key(KEY) {
+    if !table.get("enabled").and_then(Item::as_bool).unwrap_or(only) {
         return None;
     }
+    if let Some(item) = table.get_mut(KEY) {
+        // Only migrate an unchanged fallback owned by a pre-300s receipt.
+        let origin = match previous {
+            Some("bool") => "300000:bool",
+            Some("table") => "300000:table",
+            Some("absent") => "300000:absent",
+            _ => return None,
+        };
+        if item.as_integer() != Some(LEGACY_MS) {
+            return None;
+        }
+        replace(item, WAIT_MS.into());
+        return Some(origin);
+    }
     table.insert(KEY, toml_edit::value(WAIT_MS));
-    Some("table")
+    Some("300000:table")
 }
 
 pub(super) fn uninstall(doc: &mut DocumentMut, original: Option<&str>) -> bool {
+    let (original, expected) = match original.and_then(|s| s.strip_prefix("300000:")) {
+        Some(origin) => (Some(origin), WAIT_MS),
+        None => (original, LEGACY_MS),
+    };
     let Some("bool" | "table" | "absent") = original else {
         return false;
     };
@@ -54,7 +73,7 @@ pub(super) fn uninstall(doc: &mut DocumentMut, original: Option<&str>) -> bool {
     let Some(table) = item.as_table_like_mut() else {
         return false;
     };
-    if table.get(KEY).and_then(Item::as_integer) != Some(WAIT_MS) {
+    if table.get(KEY).and_then(Item::as_integer) != Some(expected) {
         return false;
     }
     table.remove(KEY);

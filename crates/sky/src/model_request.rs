@@ -11,6 +11,26 @@ pub struct Request<'a> {
     pub cancelled: bool,
     pub parent_feedback: bool,
     pub require_report: bool,
+    pub require_submission: bool,
+}
+
+impl Request<'_> {
+    pub(crate) fn submission<'a>(
+        &self,
+        state: &'a std::path::Path,
+    ) -> crate::model_loop::Submission<'a> {
+        use crate::model_loop::Submission;
+        if self.parent_feedback {
+            return Submission::Parent(state);
+        }
+        if self.require_report {
+            Submission::WorkspaceReport
+        } else if self.require_submission {
+            Submission::Delegation
+        } else {
+            Submission::Optional
+        }
+    }
 }
 
 fn parse_canonical_u64(
@@ -66,7 +86,7 @@ pub fn validate<'a>(
     let mut messages_val: Option<&'a crate::json::JsonValue> = None;
     let mut limits_val: Option<&'a crate::json::JsonValue> = None;
     let mut timeout_ms_val: Option<&'a crate::json::JsonValue> = None;
-    let mut require_report = None;
+    let mut completion = None;
     let mut parent_feedback_val = None;
     let mut cancelled_val: Option<&'a crate::json::JsonValue> = None;
 
@@ -96,12 +116,9 @@ pub fn validate<'a>(
                 }
                 cancelled_val = Some(v);
             }
-            "require_report" => match v {
-                crate::json::JsonValue::Bool(b) if require_report.is_none() => {
-                    require_report = Some(*b)
-                }
-                _ => return Err(INVALID_ARGUMENT),
-            },
+            "require_submission" | "require_report" if completion.is_none() => {
+                completion = Some((k.as_str(), v.as_bool().ok_or(INVALID_ARGUMENT)?));
+            }
             "parent_feedback" if cfg!(feature = "study-parent-feedback") => {
                 if parent_feedback_val.is_some() {
                     return Err(INVALID_ARGUMENT);
@@ -268,6 +285,7 @@ pub fn validate<'a>(
         timeout_ms,
         cancelled,
         parent_feedback,
-        require_report: require_report.unwrap_or(false),
+        require_report: completion == Some(("require_report", true)),
+        require_submission: completion == Some(("require_submission", true)),
     })
 }

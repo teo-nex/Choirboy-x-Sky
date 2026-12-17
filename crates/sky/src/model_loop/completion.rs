@@ -14,6 +14,7 @@ pub(super) fn parent_completion_briefing(messages: &mut JsonValue) {
 }
 
 pub(super) const PARENT_REMINDER: &str = "Your ordinary final response did not submit a candidate for parent review. Continue in this same session and workspace. Fix any remaining failures, then call code_verify with complete:true. A previous successful check without complete:true does not submit. No restart or budget reset.";
+pub(super) const DELEGATION_REMINDER: &str = "Text alone did not submit the candidate. Keep this workspace and reuse successful changes. Finish missing edits and fix any failures, then call code_verify with complete:true. All selected checks must pass. Do not send another text summary.";
 pub(super) const REPORT_REMINDER: &str = "The workspace report has not been submitted. Use the next two requests to write the report and submit it with code_verify complete:true.";
 
 pub(super) fn incomplete_completion(

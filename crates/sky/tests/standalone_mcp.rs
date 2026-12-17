@@ -100,6 +100,11 @@ fn answer_turn(mut stream: TcpStream, turn: usize) {
     let frame = format!(
         r#"{{"choices":[{{"index":0,"delta":{{"role":"assistant","tool_calls":[{call}]}},"finish_reason":"tool_calls"}}]}}"#
     );
+    let frame = if turn == 2 {
+        r#"{"choices":[{"index":0,"delta":{"role":"assistant","content":"Done."},"finish_reason":"stop"}]}"#.to_owned()
+    } else {
+        frame
+    };
     let usage = r#"{"choices":[],"usage":{"prompt_tokens":40,"completion_tokens":12}}"#;
     let sse = format!("data: {frame}\n\ndata: {usage}\n\ndata: [DONE]\n\n");
     write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}", sse.len()).unwrap();
@@ -713,6 +718,8 @@ fn session_delegation_returns_summary_and_keeps_full_result_available() {
         started_tx.send(()).unwrap();
         release_rx.recv_timeout(Duration::from_secs(30)).unwrap();
         answer_turn(stream, 0);
+        // A text-only stop after writing must resume this same candidate.
+        answer_turn(listener.accept().unwrap().0, 2);
         answer_turn(listener.accept().unwrap().0, 1);
         for turn in 0..2 {
             answer_turn(listener.accept().unwrap().0, turn);

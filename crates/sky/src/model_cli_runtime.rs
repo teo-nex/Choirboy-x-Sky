@@ -120,6 +120,7 @@ pub fn run(
         report_startup_failure("install_ui_adapters", error);
     })?;
 
+    let submission = request.submission(state);
     let mut outcome = model_loop::run_with_submission(
         &client,
         request.messages,
@@ -127,10 +128,7 @@ pub fn run(
         request.limits,
         deadline,
         &cancelled_flag,
-        model_loop::Submission::new(
-            request.parent_feedback.then_some(state),
-            request.require_report,
-        ),
+        submission,
     );
 
     record_verification(&mut outcome, &tools, state, &validated.draft.checks);
