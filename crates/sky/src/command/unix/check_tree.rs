@@ -310,7 +310,7 @@ fn pinned_source_digest(source: &CloneSource, max_bytes: usize) -> Result<Option
     #[cfg(feature = "study-public-inputs")]
     {
         let bytes = read_source_bytes(source, max_bytes)?;
-        return Ok(Some(crate::sha256::hex(&bytes)));
+        Ok(Some(crate::sha256::hex(&bytes)))
     }
     #[cfg(not(feature = "study-public-inputs"))]
     {
