@@ -95,6 +95,60 @@ fn parse(expr: &str) -> R<Query> {
     }
 }
 
+// A complete read of an ordered two-field status log can justify asking the
+// worker to recheck its inputs. It cannot change a query or the solver result.
+fn final_states(text: &str) -> Option<BTreeMap<&str, bool>> {
+    if text.len() > 32768 {
+        return None;
+    }
+    let mut states = BTreeMap::new();
+    for (index, line) in text.lines().enumerate() {
+        let (number, row) = line.split_once(':')?;
+        if index >= 2 * MAX_ROWS || number.parse::<usize>().ok()? != index + 1 {
+            return None;
+        }
+        let mut fields = row.split_whitespace();
+        let id = fields.next()?;
+        let active = match fields.next()?.to_lowercase().as_str() {
+            "active" | "restored" | "reinstated" | "активен" | "восстановлен" => {
+                true
+            }
+            "cancelled" | "canceled" | "inactive" | "отменен" | "отменён" => false,
+            _ => return None,
+        };
+        if !sql::label(id) || fields.next().is_some() {
+            return None;
+        }
+        states.insert(id, active);
+    }
+    Some(states)
+}
+
+pub(crate) fn route_update_conflict<'a>(
+    expr: &str,
+    result: &J,
+    mut logs: impl Iterator<Item = &'a str>,
+) -> bool {
+    if !expr.trim_start().starts_with("earliest_path(") {
+        return false;
+    }
+    let Ok(Query::Path { exclude, .. }) = parse(expr) else {
+        return false;
+    };
+    let used = result.get("ids").and_then(J::as_array);
+    logs.any(|text| {
+        final_states(text).is_some_and(|states| {
+            states.into_iter().any(|(id, active)| {
+                if active {
+                    exclude.contains(id)
+                } else {
+                    used.is_some_and(|ids| ids.iter().any(|v| v.as_str() == Some(id)))
+                }
+            })
+        })
+    })
+}
+
 fn project<const N: usize>(data: &Value, cols: &[String; N]) -> R<Rows<N>> {
     let rows = data.list().map_err(|_| TABLE)?;
     if !(1..=MAX_ROWS).contains(&rows.len()) {

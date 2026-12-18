@@ -358,6 +358,14 @@ fn ranked_choices_only_hint_for_a_tabular_decision() {
     assert!(prompt(&d).contains("knapsack("));
     d.requirements[0].text = "Choose the earliest arrival, then fewest stops.".into();
     assert!(prompt(&d).contains("earliest_path("));
+    assert!(!prompt(&d).contains("final status per ID"));
+    d.requirements[0].text += " The latest status replaces the previous one.";
+    assert!(prompt(&d).contains("final status per ID"));
+    d.requirements[0].text =
+        "Выбери самое раннее прибытие. Для рейса важен последний статус.".into();
+    assert!(prompt(&d).contains("final status per ID"));
+    d.requirements[0].text = "List these updates in chronological order.".into();
+    assert!(!prompt(&d).contains("final status per ID"));
     d.requirements[0].text = "Sum the costs by category.".into();
     assert!(!prompt(&d).contains("earliest_path("));
     d.requirements[0].text = "Максимизируй стоимость. При равенстве выбери меньший вес.".into();

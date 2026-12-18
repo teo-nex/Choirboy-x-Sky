@@ -102,6 +102,23 @@ pub(super) enum TableTask {
     Revisions,
 }
 
+pub(super) fn ordered_updates(draft: &crate::sealed::Draft) -> bool {
+    draft.requirements.iter().any(|r| {
+        let words = r.text.to_lowercase();
+        [
+            "chronological",
+            "last status",
+            "latest status",
+            "last update",
+            "хронолог",
+            "последний статус",
+            "последнее обновление",
+        ]
+        .iter()
+        .any(|s| words.contains(s))
+    })
+}
+
 // Only recognize a single explicit snapshot in the caller's instructions.
 // Never interpolate the requirement, a column name or a table value into a hint.
 pub(super) fn snapshot_time(draft: &crate::sealed::Draft) -> Option<i64> {
@@ -311,6 +328,9 @@ pub(super) fn compile_briefing_messages(
     let table_task = table_task(draft);
     if table_task == Some(TableTask::Selection) {
         system_instructions.push_str(SELECTION_GUIDANCE);
+        if ordered_updates(draft) {
+            system_instructions.push_str("\nFor last-status-wins updates, keep one final status per ID before computing exclusions. A later activation restores a cancelled ID. Exclude only IDs still inactive at the end, plus any independent restrictions.");
+        }
     } else if table_task == Some(TableTask::Revisions) {
         system_instructions.push_str(REVISION_GUIDANCE);
         if let Some(t) = snapshot_time(draft) {

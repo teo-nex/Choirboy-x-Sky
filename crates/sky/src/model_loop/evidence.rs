@@ -137,6 +137,8 @@ fn suspect_lower_bound(expr: &str, cutoff: i64) -> bool {
 
 const SELECTION_REVIEW: &str = "The ID list in the written JSON differs from the last computed selection. Reread the file and compare the IDs in order against the code_compute result. Check the calculation parameters and all tie-breakers. If they match the task, copy the computed IDs exactly. Otherwise verify your alternative. Run code_verify with complete:true again even if unchanged.";
 
+const UPDATES_REVIEW: &str = "The route calculation appears to exclude a reactivated ID or use an inactive one. Replay the status log in order, keeping only the final state per ID. An activation supersedes an earlier cancellation when the latest status wins. Check other restrictions, recompute earliest_path with the final exclusions, and compare the full ordered result. Reread the file before any edit and run code_verify with complete:true again even if unchanged.";
+
 // Only inspect structured results the worker has already seen. A task may
 // rename the ID field or legitimately transform the result, so ask the worker
 // to check a discrepancy once. Never substitute values into a file here.
@@ -240,8 +242,10 @@ impl Session<'_> {
             message
         } else if reversed {
             SNAPSHOT_REVIEW
-        } else if task == Some(TableTask::Selection) && self.selection_disagrees(draft) {
-            SELECTION_REVIEW
+        } else if task == Some(TableTask::Selection)
+            && let Some(message) = self.selection_reminder(draft)
+        {
+            message
         } else if briefing::needs_evidence_guidance(draft)
             && let Some(message) = self.citation_reminder(draft)
         {
@@ -257,9 +261,9 @@ impl Session<'_> {
         self.append_feedback(None, message).is_ok()
     }
 
-    fn selection_disagrees(&self, draft: &crate::sealed::Draft) -> bool {
+    fn selection_reminder(&self, draft: &crate::sealed::Draft) -> Option<&'static str> {
         let [target] = draft.write_scope.as_slice() else {
-            return false;
+            return None;
         };
         let mut computed = None;
         let mut written = None;
@@ -274,7 +278,7 @@ impl Session<'_> {
                     && let Some(value) = result.get("value")
                     && (value.get("ids").is_some() || value == &JsonValue::Null)
                 {
-                    computed = Some(value);
+                    computed = Some((call, value));
                 }
                 if path == Some(target.as_str()) {
                     // A patch fragment cannot establish the complete output.
@@ -293,9 +297,37 @@ impl Session<'_> {
                 }
             }
         }
-        computed
-            .zip(written)
-            .is_some_and(|(v, t)| different_selection(v, t))
+        let (query, value) = computed?;
+        if briefing::ordered_updates(draft)
+            && let Some(expr) = query.arguments.get("expr").and_then(JsonValue::as_str)
+        {
+            // Only full, successful reads from other granted inputs. A range
+            // could omit a later update. Do not copy any file text to feedback.
+            let logs = self
+                .turns
+                .iter()
+                .flat_map(|t| t.tool_calls.iter().zip(&t.tool_results))
+                .filter_map(|(call, result)| {
+                    let path = result.get("path")?.as_str()?;
+                    if call.name != "code_read"
+                        || call.arguments.as_object()?.len() != 1
+                        || result.get("ok")?.as_bool() != Some(true)
+                        || result.get("truncated")?.as_bool() != Some(false)
+                        || path == target
+                        || Some(path) == query.arguments.get("path")?.as_str()
+                        || !draft.inputs.iter().any(|p| p == path)
+                    {
+                        return None;
+                    }
+                    result.get("text")?.as_str()
+                });
+            if crate::model_compute::route_update_conflict(expr, value, logs) {
+                return Some(UPDATES_REVIEW);
+            }
+        }
+        written
+            .filter(|text| different_selection(value, text))
+            .map(|_| SELECTION_REVIEW)
     }
 
     fn citation_reminder(&self, draft: &crate::sealed::Draft) -> Option<&'static str> {

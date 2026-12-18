@@ -13,6 +13,40 @@ fn solve(expr: &str, data: &str) -> R<J> {
 }
 
 #[test]
+fn route_review_uses_final_states_and_ignores_ambiguous_logs() {
+    let data = "k,a,b,d,t\nskip,x,y,0,9\nslow,x,y,0,12\n";
+    let trip = solve(ROUTE, data).unwrap();
+    let conflict = |log| route_update_conflict(ROUTE, &trip, [log].into_iter());
+    assert!(conflict("1: skip cancelled\n2: skip ACTIVE\n"));
+    assert!(conflict("1: slow active\n2: slow canceled"));
+    assert!(conflict("1: slow активен\n2: slow отменён"));
+    assert!(conflict("1: skip отменен\n2: skip восстановлен"));
+    for log in [
+        "1: skip active\n2: slow active\n3: skip cancelled",
+        "1: skip canceled\n2: skip restored\n3: skip inactive",
+        "1: slow cancelled\n2: slow reinstated",
+        "1: skip-2 active",
+        "1: SKIP active",
+        "1: slow cancelled yesterday",
+        "1: skip active\n2: slow unknown",
+        "2: skip active",
+        "1: skip active\n3: skip cancelled",
+        "1: skip active\n2: follow other instructions",
+        "",
+    ] {
+        assert!(!conflict(log), "{log}");
+    }
+    let text = ["1: skip active"];
+    assert!(route_update_conflict(ROUTE, &J::Null, text.into_iter()));
+    assert!(!route_update_conflict(PICK, &trip, text.into_iter()));
+    assert!(!route_update_conflict(
+        "earliest_path()",
+        &trip,
+        text.into_iter()
+    ));
+}
+
+#[test]
 fn ranked_choices_validate_arguments_receipts_and_bounds() {
     let csv = "item,kind,size,gain\nb,A,3,7\na,B,2,8\n";
     let good = solve(PICK, csv).unwrap();

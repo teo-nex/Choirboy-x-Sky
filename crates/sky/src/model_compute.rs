@@ -19,6 +19,7 @@ mod packed;
 mod rotation;
 #[path = "model_compute_selection.rs"]
 mod selection;
+pub(crate) use selection::route_update_conflict;
 #[path = "model_compute_sql.rs"]
 mod sql;
 
