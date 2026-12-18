@@ -97,6 +97,8 @@ const MESSAGES: &[&str] = &[
     sql::WORK,
     sql::COLUMNS,
     sql::TABLE_QUERY,
+    sql::QUERY_PATH,
+    sql::QUERY_FIELDS,
     sql::OBJECT_FORM,
     sql::SOURCE_FORM,
     input::TRAILING_ARRAY,

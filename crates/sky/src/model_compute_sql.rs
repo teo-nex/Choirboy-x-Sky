@@ -15,6 +15,8 @@ use rusqlite::{
 };
 use std::cell::Cell as Counter;
 
+pub(super) const QUERY_PATH: &str = "This SQL call has no input file. To query the input table data, supply the granted path on every code_compute call. Use one read-only SELECT or non-recursive WITH.";
+pub(super) const QUERY_FIELDS: &str = "Use one read-only SELECT or non-recursive WITH over data. Reread the header or JSON keys with code_read. Use those exact column names and quote reserved words.";
 pub(super) const TABLE_QUERY: &str = "Use one read-only SELECT or non-recursive WITH over data and the exact field names. Check column spelling and quote reserved words.";
 pub(super) const QUERY: &str = "Invalid table query. Use one read-only SELECT or non-recursive WITH over data and the CSV header names.";
 pub(super) const FORM: &str =
@@ -274,7 +276,13 @@ pub(super) fn query(expr: &str, source: Option<(&str, &[u8])>, budget: &mut Budg
             ticks.get() >= 800
         }),
     );
-    let mut stmt = db.prepare(expr).map_err(sql_error)?;
+    // A previous query never binds a file for the next call. Use only
+    // fixed messages here, since SQLite diagnostics can contain input text.
+    let mut stmt = db.prepare(expr).map_err(|error| match sql_error(error) {
+        TABLE_QUERY if source.is_none() => QUERY_PATH,
+        TABLE_QUERY => QUERY_FIELDS,
+        other => other,
+    })?;
     if !stmt.readonly() || stmt.column_count() == 0 {
         return Err(TABLE_QUERY);
     }
@@ -323,6 +331,23 @@ mod tests {
             &mut Budget::new(),
         )
     }
+    #[test]
+    fn prepare_hints_distinguish_missing_files_and_column_names() {
+        let q = "SELECT n FROM data";
+        assert!(run(q).is_ok());
+        let no_file = query(q, None, &mut Budget::new()).unwrap_err();
+        let wrong_key = run("SELECT bogus_private_label FROM data").unwrap_err();
+        assert_eq!(no_file, QUERY_PATH);
+        assert_eq!(wrong_key, QUERY_FIELDS);
+        for hint in [no_file, wrong_key, TABLE_QUERY] {
+            assert_eq!(super::super::trusted_hint(Some(hint)), Some(hint));
+            assert!(!hint.contains("bogus_private_label"));
+        }
+        assert!(super::super::trusted_hint(Some("no such column: bogus_private_label")).is_none());
+        assert!(query("SELECT 1", None, &mut Budget::new()).is_ok());
+        assert_eq!(run("SELECT 1.5 FROM data").unwrap_err(), CELLS);
+    }
+
     #[test]
     fn windows_and_labels_preserve_group_identity() {
         let r=run("WITH s AS (SELECT key,n,lag(n) OVER (PARTITION BY key ORDER BY stamp) AS prev FROM data) SELECT key,sum(n-coalesce(prev,0)) FROM s GROUP BY key ORDER BY key").unwrap();
