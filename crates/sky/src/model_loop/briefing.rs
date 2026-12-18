@@ -41,7 +41,7 @@ const EVIDENCE_GUIDANCE: &str = concat!(
     "transaction unless they establish a term or determine which rule applies."
 );
 
-fn needs_evidence_guidance(draft: &crate::sealed::Draft) -> bool {
+pub(super) fn needs_evidence_guidance(draft: &crate::sealed::Draft) -> bool {
     if !draft.write_scope.iter().any(|path| path.ends_with(".json")) {
         return false;
     }
@@ -157,7 +157,10 @@ pub(super) fn compile_briefing_messages(
             "It reads the final JSON array in a .md or .txt brief directly, even beyond a truncated preview. ",
             "For flat objects use a SQLite SELECT over data. JSON null is SQL NULL, booleans are 0/1 and rowid is input order. ",
             "For lists use integer formulas on data. Nested map rebinds x and i, so save outer values with let(name,x,body). ",
-            "Use zeros(n) for a zero vector and range(n) only for indices. Use the actual tool result, not a mental estimate."
+            "For dynamic programming use foldmap(rows,initial_vector,cell_expression) instead of enumerating subsets. ",
+            "Each row x updates every index i simultaneously from previous vector acc. Include index zero when sizing the state. ",
+            "For example foldmap(data,zeros(3),acc[i]+x[i]) sums three columns. range(n) is limited to 2048. ",
+            "Use the actual tool result, not a mental estimate."
         ));
     }
     if draft.write_scope.iter().any(|path| path.ends_with(".gltf")) {

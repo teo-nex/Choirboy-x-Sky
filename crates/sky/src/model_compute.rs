@@ -661,6 +661,28 @@ impl Eval<'_, '_> {
                     let item = self.eval(*new, frame, d)?;
                     set_item(v, k, item, self.budget)
                 }
+                // Vector recurrence: the row remains x and every cell reads
+                // the same immutable previous state. No nested map capture.
+                ("foldmap", [v, init, body]) => {
+                    let rows = self.eval(*v, frame, d)?;
+                    let mut acc = self.eval(*init, frame, d)?;
+                    let width = acc.list()?.len();
+                    for x in rows.list()? {
+                        self.budget.charge(1)?;
+                        self.budget.cells(width)?;
+                        let mut next = Vec::with_capacity(width);
+                        for i in 0..width {
+                            let cell = Frame {
+                                x: Some(x),
+                                i: Some(i),
+                                acc: Some(&acc),
+                            };
+                            next.push(self.eval(*body, &cell, d)?);
+                        }
+                        acc = list(next)?;
+                    }
+                    Ok(acc)
+                }
                 ("fold", [v, init, body]) => {
                     let v = self.eval(*v, frame, d)?;
                     let mut acc = self.eval(*init, frame, d)?;
@@ -887,6 +909,25 @@ mod tests {
         ] {
             assert_eq!(json::stringify(&run(expr).unwrap()), want, "{expr}");
         }
+    }
+
+    #[test]
+    fn foldmap_updates_each_vector_from_one_snapshot() {
+        for (expr, expected) in [
+            ("foldmap([1,2,4],zeros(4),if(i==0,x,acc[i-1]))", "[4,2,1,0]"),
+            ("foldmap([[3,2],[5,4]],zeros(2),acc[i]+x[i])", "[8,6]"),
+            ("foldmap([],range(3),1/0)", "[0,1,2]"),
+            ("foldmap([0],[],1/0)", "[]"),
+        ] {
+            assert_eq!(json::stringify(&run(expr).unwrap()), expected);
+        }
+        assert!(run("foldmap([1],0,x)").is_err());
+        assert!(run("foldmap(1,[0],x)").is_err());
+        assert_eq!(
+            run("foldmap(range(128),zeros(1024),1)"),
+            Err(CELL_LIMIT.into())
+        );
+        assert!(run("foldmap(range(100),[0],acc)").is_err());
     }
 
     #[test]

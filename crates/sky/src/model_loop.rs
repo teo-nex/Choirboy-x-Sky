@@ -36,6 +36,7 @@ pub struct Outcome {
 
 mod briefing;
 mod completion;
+mod evidence;
 mod history;
 mod recovery;
 mod resume;
@@ -368,6 +369,9 @@ impl Session<'_> {
         history_retained: bool,
     ) -> Result<bool, String> {
         use crate::parent_feedback::{self, Decision};
+        if history_retained && self.review_attribution(tools) {
+            return Ok(false);
+        }
         let Submission::Parent(state) = self.submission else {
             return Ok(true);
         };
