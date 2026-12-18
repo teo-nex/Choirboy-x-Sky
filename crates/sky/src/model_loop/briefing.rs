@@ -102,6 +102,60 @@ pub(super) enum TableTask {
     Revisions,
 }
 
+// Only recognize a single explicit snapshot in the caller's instructions.
+// Never interpolate the requirement, a column name or a table value into a hint.
+pub(super) fn snapshot_time(draft: &crate::sealed::Draft) -> Option<i64> {
+    let [requirement] = draft.requirements.as_slice() else {
+        return None;
+    };
+    if requirement.source != "user" || requirement.text.len() > MAX_INLINE_INPUT_BYTES {
+        return None;
+    }
+    let text = requirement.text.to_lowercase();
+    let words: Vec<_> = text
+        .split_whitespace()
+        .map(|w| {
+            w.trim_start_matches('(')
+                .trim_end_matches([')', '.', ',', ':', ';'])
+        })
+        .collect();
+    let mut bound = None;
+    for (i, word) in words.iter().enumerate() {
+        let Ok(value) = word.parse::<i64>() else {
+            continue;
+        };
+        let left = &words[..i];
+        let inclusive = words.get(i + 1) == Some(&"inclusive");
+        // "Starting at time ..." gives a lower bound. A prefix on a key
+        // elsewhere in the sentence says nothing about the time window.
+        if matches!(left, [.., start, "at", "time"] | [.., start, "at", _, "time"]
+            if matches!(*start, "start" | "starts" | "starting" | "begin" | "begins" | "beginning" | "from"))
+            || matches!(words.get(i + 2), Some(&("onward" | "onwards")))
+        {
+            continue;
+        }
+        let snapshot = matches!(
+            left,
+            [.., "as", "of"]
+                | [.., "at", "cutoff"]
+                | [.., "по", "состоянию", "на"]
+                | [.., "на", "момент"]
+                | [.., "не", "позднее"]
+        ) || (inclusive
+            && matches!(
+                left,
+                [.., "as", "of", _] | [.., "at", "time"] | [.., "at", _, "time"]
+            ));
+        if snapshot {
+            if bound.is_some_and(|earlier| earlier != value) {
+                return None;
+            }
+            bound = Some(value);
+        }
+    }
+    bound
+}
+
 pub(super) fn table_task(draft: &crate::sealed::Draft) -> Option<TableTask> {
     if !draft.write_scope.iter().any(|p| p.ends_with(".json"))
         || !draft.inputs.iter().any(|p| source_table(draft, p))
@@ -259,6 +313,11 @@ pub(super) fn compile_briefing_messages(
         system_instructions.push_str(SELECTION_GUIDANCE);
     } else if table_task == Some(TableTask::Revisions) {
         system_instructions.push_str(REVISION_GUIDANCE);
+        if let Some(t) = snapshot_time(draft) {
+            system_instructions.push_str(&format!(
+                "\nFor a historical snapshot through {t}, filter the time column with time <= {t} BEFORE ranking. Later events are still in the future. Identifier prefixes apply only to keys. Preserve any explicit start of a time window."
+            ));
+        }
     } else if draft
         .inputs
         .iter()

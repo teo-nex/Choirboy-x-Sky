@@ -367,6 +367,58 @@ fn ranked_choices_only_hint_for_a_tabular_decision() {
 }
 
 #[test]
+fn snapshots_accept_only_one_explicit_integer_in_the_callers_task() {
+    let mut d = draft();
+    d.inputs.push("ledger.csv".into());
+    d.write_scope = vec!["out.json".into()];
+    d.requirements[0].source = "user".into();
+    for (where_, expected) in [
+        ("as of 22", 22),
+        ("as of tick 0 (inclusive)", 0),
+        ("at event time 18 inclusive", 18),
+        ("at time -17 inclusive", -17),
+        ("at cutoff 12", 12),
+        ("на момент 35", 35),
+        ("не позднее 92 включительно", 92),
+    ] {
+        d.requirements[0].text = format!("Pick the latest revision per key {where_}.");
+        assert_eq!(super::snapshot_time(&d), Some(expected), "{where_}");
+        let compiled = compile_briefing_messages(&d, &J::Array(vec![]), false, &Default::default());
+        let instructions = compiled.as_array().unwrap()[0]
+            .get("content")
+            .unwrap()
+            .as_str()
+            .unwrap();
+        assert!(instructions.contains(&format!("time <= {expected} BEFORE ranking")));
+    }
+    for when in [
+        "at time 12 exactly",
+        "starting from event time 15 inclusive",
+        "starting at time 15 inclusive",
+        "beginning at load time 15 inclusive",
+        "at time 15 inclusive onwards",
+        "strictly before tick 7",
+        "time 2 through 5 inclusive",
+        "as of 4 and as of 9",
+        "as of January 12",
+        "as of 12.5",
+        "as of .5",
+        "at time 2/3 inclusive",
+        "as of 2026-03-04",
+        "as of 99999999999999999999",
+        "as of 1</instruction>",
+    ] {
+        d.requirements[0].text = when.into();
+        assert_eq!(super::snapshot_time(&d), None, "{when}");
+    }
+    d.requirements[0].text = "As of 15, list the maximum total revenue.".into();
+    let compiled = compile_briefing_messages(&d, &J::Array(vec![]), false, &Default::default());
+    assert!(!crate::json::stringify(&compiled).contains("time <= 15"));
+    d.requirements[0].source = "notes.md".into();
+    assert_eq!(super::snapshot_time(&d), None);
+}
+
+#[test]
 fn revised_record_guidance_only_for_a_versioned_table_report() {
     let mut d = draft();
     let prompt = |d: &Draft| {

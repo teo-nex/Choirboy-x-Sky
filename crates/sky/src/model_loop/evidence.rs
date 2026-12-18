@@ -92,6 +92,49 @@ const RANK_REVIEW: &str = "The open check may only confirm the format. Verify th
 
 const REVISION_REVIEW: &str = "The open check may only confirm the format. Use code_compute on the original table. Check eligibility at the specified time, row precedence per key, cancellations and final totals in that order where applicable. Compare the resulting keys and amounts. Reread the file before correcting it and run code_verify with complete:true again even if unchanged.";
 
+const SNAPSHOT_REVIEW: &str = "The table query uses a lower bound at the snapshot cutoff. Check which column it filters. A historical snapshot at T inclusive must include earlier events and exclude future events. Apply time <= T before ranking versions. A key prefix is independent of time. Keep other lower bounds if requested. Recompute on the original table, compare the keys and totals, reread before correcting the file, then run code_verify with complete:true again even if unchanged.";
+
+// Advisory only. Look for a simple comparison with this exact integer.
+// Skip quoted text, comments and compound windows. Do not evaluate or edit SQL.
+fn suspect_lower_bound(expr: &str, cutoff: i64) -> bool {
+    if expr.contains("--")
+        || expr.contains("/*")
+        || expr
+            .split(|c: char| !c.is_alphanumeric() && c != '_')
+            .any(|w| w.eq_ignore_ascii_case("not") || w.eq_ignore_ascii_case("between"))
+    {
+        return false;
+    }
+    let mut chars = expr.chars();
+    let mut found = false;
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' | '"' | '`' | '[' => {
+                let end = if c == '[' { ']' } else { c };
+                chars.by_ref().find(|&v| v == end);
+            }
+            '<' if chars.as_str().starts_with('>') => {
+                chars.next();
+            }
+            '<' => return false,
+            '>' if chars.as_str().starts_with('>') => {
+                chars.next();
+            }
+            '>' => {
+                let tail = chars.as_str();
+                let rhs = tail.strip_prefix('=').unwrap_or(tail).trim_start();
+                let token = rhs
+                    .split(|c: char| c.is_whitespace() || matches!(c, ')' | ',' | ';'))
+                    .next()
+                    .unwrap_or_default();
+                found |= token.parse::<i64>() == Ok(cutoff);
+            }
+            _ => {}
+        }
+    }
+    found
+}
+
 const SELECTION_REVIEW: &str = "The ID list in the written JSON differs from the last computed selection. Reread the file and compare the IDs in order against the code_compute result. Check the calculation parameters and all tie-breakers. If they match the task, copy the computed IDs exactly. Otherwise verify your alternative. Run code_verify with complete:true again even if unchanged.";
 
 // Only inspect structured results the worker has already seen. A task may
@@ -154,28 +197,49 @@ impl Session<'_> {
             return false;
         }
         let task = briefing::table_task(draft);
-        let computations = self.turns.iter().flat_map(|turn| {
-            turn.tool_calls
-                .iter()
-                .zip(&turn.tool_results)
-                .filter(|(call, _)| call.name == "code_compute")
-                .map(|(call, result)| {
-                    (
-                        result.get("ok").and_then(JsonValue::as_bool) == Some(true),
-                        task.is_some()
-                            && call
-                                .arguments
-                                .get("path")
-                                .and_then(JsonValue::as_str)
-                                .is_some_and(|path| {
-                                    briefing::source_table(draft, path)
-                                        && draft.inputs.iter().any(|p| p == path)
-                                }),
-                    )
-                })
-        });
+        let cutoff = if task == Some(TableTask::Revisions) {
+            briefing::snapshot_time(draft)
+        } else {
+            None
+        };
+        let mut reversed = false;
+        let computations = self
+            .turns
+            .iter()
+            .flat_map(|turn| {
+                turn.tool_calls
+                    .iter()
+                    .zip(&turn.tool_results)
+                    .filter(|(call, _)| call.name == "code_compute")
+            })
+            .map(|(call, result)| {
+                let ok = result.get("ok").and_then(JsonValue::as_bool) == Some(true);
+                let on_source = task.is_some()
+                    && call
+                        .arguments
+                        .get("path")
+                        .and_then(JsonValue::as_str)
+                        .is_some_and(|path| {
+                            briefing::source_table(draft, path)
+                                && draft.inputs.iter().any(|p| p == path)
+                        });
+                // A subsequent scalar sum does not supersede the source predicate.
+                if ok
+                    && on_source
+                    && let Some(t) = cutoff
+                {
+                    reversed = call
+                        .arguments
+                        .get("expr")
+                        .and_then(JsonValue::as_str)
+                        .is_some_and(|expr| suspect_lower_bound(expr, t));
+                }
+                (ok, on_source)
+            });
         let reminder = if let Some(message) = calculation_reminder(task, computations) {
             message
+        } else if reversed {
+            SNAPSHOT_REVIEW
         } else if task == Some(TableTask::Selection) && self.selection_disagrees(draft) {
             SELECTION_REVIEW
         } else if briefing::needs_evidence_guidance(draft)
@@ -289,6 +353,45 @@ impl Session<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_review_scopes_a_simple_lower_bound_to_the_actual_cutoff() {
+        for expr in [
+            "SELECT k FROM data WHERE t>=17",
+            "SELECT k FROM data WHERE (CAST(receipt AS INTEGER) >= 17) AND status <> 'off'",
+            "SELECT k FROM data WHERE flag <> 2 AND clock > 17 ORDER BY k",
+            "SELECT k FROM data WHERE [when] >=\n17;",
+        ] {
+            assert!(suspect_lower_bound(expr, 17), "{expr}");
+            assert!(!suspect_lower_bound(expr, 1));
+        }
+        assert!(suspect_lower_bound(
+            "SELECT k FROM data WHERE tick >= -8",
+            -8
+        ));
+        for expr in [
+            "t <= 17",
+            "t < 17",
+            "t=17",
+            "t <> 17",
+            "t >> 17",
+            "t >= 170",
+            "t > 17.50",
+            "t >= 17+1",
+            "t >= 17 and t < 22",
+            "t > 17 and e BETWEEN 10 and 18",
+            "NOT(t >= 17)",
+            "name = 'don''t include >= 17 here'",
+            "col = '>= 17 '",
+            "x = [>= 17 ]",
+            "x = \" >= 17 \"",
+            "x = `x >= 17 `",
+            "id > 3 -- t >= 17",
+            "/* t >= 17 */",
+        ] {
+            assert!(!suspect_lower_bound(expr, 17), "{expr}");
+        }
+    }
 
     #[test]
     fn ranked_choices_check_the_final_ordered_list_against_the_receipt() {
