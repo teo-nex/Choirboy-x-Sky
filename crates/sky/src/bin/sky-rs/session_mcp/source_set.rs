@@ -18,7 +18,7 @@ pub(super) fn schema() -> JsonValue {
         (
             "description",
             util::s(
-                "Skip listing: replace read/write/create with one package (files: src/*.py, nonrecursive). With edit_contains (case-sensitive literal, e.g. 'def parse('), only its unique file is writable. Without it, up to 64 package files are candidates and the worker may edit at most one.",
+                "Instead of read/write/create, give files like src/*.py (one directory, excluding check_inputs). Optional edit_contains selects a unique file by case-sensitive literal (3–256 UTF-8 bytes, one line). Otherwise edit at most one of up to 64 files.",
             ),
         ),
         (

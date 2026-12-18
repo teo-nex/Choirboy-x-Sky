@@ -19,10 +19,8 @@ mod source_set;
 use requests::Catalog;
 
 const GUIDE: &str = concat!(
-    "Delegate once with checks. For a whole source package, use source_set directly: ",
-    "Sky lists files and verifies a unique literal target, or lets the worker choose at most one file. ",
-    "Otherwise pass exact paths. The worker reads the source. Never apply. ",
-    "IDs are per project; include project on follow-ups for ambiguous IDs."
+    "Delegate once with a short unique ID and checks. Use source_set directly for a package or give exact paths. ",
+    "Sky reads the sources and never applies. Include project on follow-ups for ambiguous IDs."
 );
 #[cfg(test)]
 use sky::mcp_server::rpc::{Frame, MAX_MESSAGE_BYTES as MAX_RPC};
@@ -276,7 +274,7 @@ fn tools(base: &Path, grants: &SessionGrants, client: sky::mcp_server::ClientGui
                                 (
                                     "description",
                                     util::s(format!(
-                                        "Goal only (1-{} Unicode characters); reference a read-only file for longer tasks.",
+                                        "Brief goal and task-specific constraints (1–{} characters). Skip restating scope, checks and delivery. For long specs reference a read-only file.",
                                         selection::MAX_TASK_CHARS
                                     )),
                                 ),
@@ -321,7 +319,7 @@ fn tools(base: &Path, grants: &SessionGrants, client: sky::mcp_server::ClientGui
                                 (
                                     "description",
                                     util::s(
-                                        "Executable checks, one argv command per string (POSIX quoting, no .git). Put prose in task.",
+                                        "One argv command per string (POSIX quoting, no .git).",
                                     ),
                                 ),
                             ]),
@@ -823,7 +821,7 @@ pub fn serve(base: &Path, opts: &Opts) -> Result<i32, String> {
                         (
                             "instructions",
                             util::s(
-                                "Use sky_delegate directly when scope and checks are known. With a package pattern, use source_set without searching first; add an edit literal to name the file or omit it to let the worker choose one file. The terminal receipt includes the candidate; report it without polling.",
+                                "Call sky_delegate once with the goal, scope and checks. For a known package use source_set without listing files. Await the receipt without polling. Review the candidate before applying.",
                             ),
                         ),
                     ]),
