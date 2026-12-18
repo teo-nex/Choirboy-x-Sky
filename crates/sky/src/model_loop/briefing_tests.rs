@@ -356,6 +356,7 @@ fn ranked_choices_only_hint_for_a_tabular_decision() {
     assert!(!prompt(&d).contains("knapsack("));
     d.write_scope = vec!["proposal.json".into()];
     assert!(prompt(&d).contains("knapsack("));
+    assert!(prompt(&d).contains("sum(cost) + (n-1)*gap"));
     d.requirements[0].text = "Choose the earliest arrival, then fewest stops.".into();
     assert!(prompt(&d).contains("earliest_path("));
     assert!(!prompt(&d).contains("final status per ID"));
@@ -446,6 +447,8 @@ fn revised_record_guidance_only_for_a_versioned_table_report() {
     assert!(!hinted(&d));
     d.write_scope = vec!["totals.json".into()];
     assert!(hinted(&d));
+    assert!(prompt(&d).contains("Lower-priority fields only break ties"));
+    assert!(prompt(&d).contains("An empty result can be correct"));
     for bound in ["time <= T", "time < T", "time >= T", "time > T"] {
         assert!(prompt(&d).contains(bound), "missing time predicate {bound}");
     }

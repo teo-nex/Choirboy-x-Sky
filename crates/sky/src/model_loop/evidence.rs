@@ -90,7 +90,7 @@ const FAILED_CHECK: &str = "The most recent code_compute check failed. Resolve t
 
 const RANK_REVIEW: &str = "The open check may only confirm the format. Verify the optimum on the original table with code_compute. Use knapsack or earliest_path if the constraints match. Apply all revisions and compare every tie-breaker in order. Reread the output before correcting it, then use code_verify with complete:true again even if unchanged.";
 
-const REVISION_REVIEW: &str = "The open check may only confirm the format. Use code_compute on the original table. Check eligibility at the specified time, row precedence per key, cancellations and final totals in that order where applicable. Compare the resulting keys and amounts. Reread the file before correcting it and run code_verify with complete:true again even if unchanged.";
+const REVISION_REVIEW: &str = "The open check may only confirm the format. Use code_compute on the original table. Check eligibility at the specified time, rank each key in the requested priority order, then inspect the winners before applying final filters. Later criteria only break ties. A valid query can return no rows. If no winners survive, follow the empty-result rule. A list of raw rows does not supersede a filtered calculation. Reread the file before correcting it and run code_verify with complete:true again even if unchanged.";
 
 const SNAPSHOT_REVIEW: &str = "The table query uses a lower bound at the snapshot cutoff. Check which column it filters. A historical snapshot at T inclusive must include earlier events and exclude future events. Apply time <= T before ranking versions. A key prefix is independent of time. Keep other lower bounds if requested. Recompute on the original table, compare the keys and totals, reread before correcting the file, then run code_verify with complete:true again even if unchanged.";
 
@@ -137,31 +137,47 @@ fn suspect_lower_bound(expr: &str, cutoff: i64) -> bool {
 
 const SELECTION_REVIEW: &str = "The ID list in the written JSON differs from the last computed selection. Reread the file and compare the IDs in order against the code_compute result. Check the calculation parameters and all tie-breakers. If they match the task, copy the computed IDs exactly. Otherwise verify your alternative. Run code_verify with complete:true again even if unchanged.";
 
+const CAPACITY_REVIEW: &str = "The IDs match the selection, but the stated used or remaining capacity differs. Check the original limit and the gap between consecutive items. Pass both unchanged to knapsack on the input table. It includes the gap once per adjacent pair. Check any unit conversions, IDs and totals. Reread before editing and run code_verify with complete:true again even if unchanged.";
+
 const UPDATES_REVIEW: &str = "The route calculation appears to exclude a reactivated ID or use an inactive one. Replay the status log in order, keeping only the final state per ID. An activation supersedes an earlier cancellation when the latest status wins. Check other restrictions, recompute earliest_path with the final exclusions, and compare the full ordered result. Reread the file before any edit and run code_verify with complete:true again even if unchanged.";
 
 // Only inspect structured results the worker has already seen. A task may
 // rename the ID field or legitimately transform the result, so ask the worker
 // to check a discrepancy once. Never substitute values into a file here.
-fn different_selection(value: &JsonValue, text: &str) -> bool {
-    let Some(ids) = value.get("ids").and_then(JsonValue::as_array) else {
-        return false;
-    };
+fn selection_feedback(value: &JsonValue, text: &str) -> Option<&'static str> {
+    let ids = value.get("ids")?.as_array()?;
     if text.len() > 32768 {
-        return false;
+        return None;
     }
-    let Ok(JsonValue::Object(fields)) = json::parse(text) else {
-        return false;
+    let JsonValue::Object(fields) = json::parse(text).ok()? else {
+        return None;
     };
     let mut list_seen = false;
+    let mut matches = false;
     for (_, field) in &fields {
         if let Some(items) = field.as_array() {
             if items == ids {
-                return false;
+                matches = true;
+                break;
             }
             list_seen |= items.iter().all(|item| item.as_str().is_some());
         }
     }
-    list_seen
+    if !matches {
+        return list_seen.then_some(SELECTION_REVIEW);
+    }
+    // Only compare like-for-like counts alongside the chosen IDs. A route
+    // has no capacity fields and a SQL table has no selection receipt.
+    let used = value.get("used")?.as_i64()?;
+    let remaining = value.get("remaining")?.as_i64()?;
+    fields.iter().find_map(|(name, field)| {
+        let expected = match name.to_ascii_lowercase().as_str() {
+            "used" | "occupied" => used,
+            "remaining" | "unused" => remaining,
+            _ => return None,
+        };
+        (field.as_i64()? != expected).then_some(CAPACITY_REVIEW)
+    })
 }
 
 fn calculation_reminder(
@@ -341,8 +357,7 @@ impl Session<'_> {
             }
         }
         self.last_full_write(target)
-            .filter(|text| different_selection(value, text))
-            .map(|_| SELECTION_REVIEW)
+            .and_then(|text| selection_feedback(value, text))
     }
 
     fn citation_reminder(&self, draft: &crate::sealed::Draft) -> Option<&'static str> {
@@ -443,7 +458,7 @@ mod tests {
     #[test]
     fn ranked_choices_check_the_final_ordered_list_against_the_receipt() {
         let value = json::parse(r#"{"ids":["K","P"],"arrival":21}"#).unwrap();
-        let conflict = |text| different_selection(&value, text);
+        let conflict = |text| selection_feedback(&value, text) == Some(SELECTION_REVIEW);
         assert!(conflict(r#"{"via":["P","K"],"time":21}"#));
         assert!(conflict(r#"{"chosen":["K","Q"],"time":21}"#));
         assert!(conflict(r#"{"journey":[],"time":21}"#));
@@ -452,10 +467,40 @@ mod tests {
         assert!(!conflict(r#"{"tick":21}"#));
         assert!(!conflict(r#"{"costs":[2,4]}"#));
         assert!(!conflict("not a JSON file"));
-        assert!(!different_selection(
-            &JsonValue::Null,
-            r#"{"chosen":["P"]}"#
-        ));
+        assert!(selection_feedback(&JsonValue::Null, r#"{"chosen":["P"]}"#).is_none());
+    }
+
+    #[test]
+    fn selection_feedback_compares_capacity_only_for_a_matching_pick() {
+        let pick = json::parse(r#"{"ids":["X","Z"],"used":17,"remaining":3,"value":50}"#).unwrap();
+        let review = |s| selection_feedback(&pick, s);
+        for answer in [
+            r#"{"items":["X","Z"],"occupied":16}"#,
+            r#"{"items":["X","Z"],"used":19}"#,
+            r#"{"items":["X","Z"],"remaining":2}"#,
+            r#"{"items":["X","Z"],"unused":4}"#,
+        ] {
+            assert_eq!(review(answer), Some(CAPACITY_REVIEW));
+        }
+        for answer in [
+            r#"{"items":["X","Z"],"used":17,"remaining":3}"#,
+            r#"{"items":["X","Z"],"occupied":17,"unused":3}"#,
+            r#"{"items":["X","Z"],"used":true,"other":2}"#,
+            r#"{"items":["X","Z"],"used":"16 kg"}"#,
+            r#"{"occupied":2}"#,
+            r#"{"items":[1,2],"used":3}"#,
+        ] {
+            assert_eq!(review(answer), None);
+        }
+        assert_eq!(
+            review(r#"{"items":["Z","X"],"used":3}"#),
+            Some(SELECTION_REVIEW)
+        );
+        let path = json::parse(r#"{"ids":["X","Z"],"arrival":21}"#).unwrap();
+        assert_eq!(
+            selection_feedback(&path, r#"{"stops":["X","Z"],"used":2}"#),
+            None
+        );
     }
 
     #[test]

@@ -67,7 +67,7 @@ const SELECTION_GUIDANCE: &str = concat!(
     "When the objectives match, use these exact expr forms with JSON arguments and actual column names:\n",
     r#"knapsack(["id","group","cost","value"],capacity,gap)"#,
     " chooses a nonempty set, at most one per group (repeat the ID column for independent items). ",
-    "Integer cost > 0, gap >= 0 between items. Maximizes value, then minimizes used capacity, then sorted IDs. Returns ids, value, used, remaining.\n",
+    "Pass the actual capacity and gap between items unchanged. For n items, used = sum(cost) + (n-1)*gap, cost > 0 and gap >= 0. Maximizes value, then minimizes used, then sorted IDs. Returns ids, value, used, remaining.\n",
     r#"earliest_path(["id","from","to","depart","arrive"],"start","end",ready,wait,[])"#,
     " allows departure >= ready and transfers >= arrival + wait. Replace [] with the final excluded IDs after applying updates. ",
     "Minimizes arrival, then legs, then ID sequence. Returns ids, arrival. Both accept up to 96 rows and return null if infeasible.\n",
@@ -84,7 +84,7 @@ const REVISION_GUIDANCE: &str = concat!(
     "Check the predicate against rows on either side of the boundary. ",
     "Use SQLite ROW_NUMBER() OVER (PARTITION BY key ORDER BY priority DESC, time DESC) ",
     "on data, adapting the columns, directions and precedence to the task. ",
-    "If a winning cancellation invalidates a key, discard it after ranking. ",
+    "Lower-priority fields only break ties. If a winning row invalidates a key, drop the key without promoting a runner-up. An empty result can be correct. ",
     "Return small rows of final keys and amounts with SUM(amount) OVER () if needed. ",
     "Use those rows to check the output. Avoid JSON aggregation functions."
 );
