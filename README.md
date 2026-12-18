@@ -1,12 +1,14 @@
 <h1 align="center"><img src="site/assets/sky-logo.svg" width="280" alt="Sky"></h1>
 <p align="center"><strong>Sky v5 Beta</strong> · A Rust worker for coding agents</p>
-<p align="center"><a href="https://github.com/teo-nex/Sky/releases/tag/v0.1.0-beta.5.0.6">Download</a> · <a href="docs/sky-rs-port.md">CLI and MCP</a> · <a href="docs/QUICKSTART.ru.md">Установка</a> · <a href="docs/SKY-5-REMOTE.ru.md">SSH и вход</a> · <a href="docs/RESEARCH.md">Research</a> · <a href="docs/RESEARCH.ru.md">Исследование</a></p>
+<p align="center"><a href="https://github.com/teo-nex/Sky/releases/tag/v0.1.0-beta.5.0.7">Download</a> · <a href="docs/sky-rs-port.md">CLI and MCP</a> · <a href="docs/QUICKSTART.ru.md">Установка</a> · <a href="docs/SKY-5-REMOTE.ru.md">SSH и вход</a> · <a href="docs/RESEARCH.md">Research</a> · <a href="docs/RESEARCH.ru.md">Исследование</a></p>
 
 Sky lets an agent delegate a coding task with a list of files it can change and a command that should pass. The worker edits a separate copy and returns the candidate, check results and usage. You decide what to apply.
 
 **New in v5** — keep the project and its dependencies on a Linux server. Your agent can run on a Mac, select a named SSH target and review the result without a local clone. The server controls file access, checks and job limits.
 
-**5.0.7 candidate** · MCP workers get one chance to finish after a text-only stop. The [Responses adapter](docs/sky-rs-port.md#chatgpt-cache-diagnostics) reuses a worker key and handles short rate limits. A [Rust check image](docs/sky-rs-port.md#rust-formatting-checks-on-nixos-and-other-linux-hosts) supports Edition 2024. The download links below still point to 5.0.6.
+**New in 5.0.7** · MCP workers get one chance to finish after a text-only stop. The [Responses adapter](docs/sky-rs-port.md#chatgpt-cache-diagnostics) reuses a worker key and handles short rate limits. A [Rust check image](docs/sky-rs-port.md#rust-formatting-checks-on-nixos-and-other-linux-hosts) supports Edition 2024.
+
+Workers can [compare selections and routes](docs/sky-rs-port.md#table-calculations) on an approved table and double-check the IDs in a JSON answer. Hosts can also [prepare one task](docs/sky-rs-port.md#prepare-a-single-task) before the model runs.
 
 **New in 5.0.6** · Sky caches read history across turns and compacts repeated reads without copying the entire history. Thanks to [tohumi](https://github.com/teo-nex/Sky/pull/89).
 
@@ -25,16 +27,16 @@ With SSH, choose where to authenticate the model. In controller mode the Mac sen
 
 ## Try a local task
 
-Download the archive for your platform and [SHA256SUMS](https://github.com/teo-nex/Sky/releases/download/v0.1.0-beta.5.0.6/SHA256SUMS) into an empty directory. Open a terminal there. Use a fresh installation directory with at least 5 GiB free for runs. Keep [4.9.2](https://github.com/teo-nex/Sky/releases/tag/v0.1.0-beta.4.9.2) separately for rollback.
+Download the archive for your platform and [SHA256SUMS](https://github.com/teo-nex/Sky/releases/download/v0.1.0-beta.5.0.7/SHA256SUMS) into an empty directory. Open a terminal there. Use a fresh installation directory with at least 5 GiB free for runs. Keep [4.9.2](https://github.com/teo-nex/Sky/releases/tag/v0.1.0-beta.4.9.2) separately for rollback.
 
-**macOS on Apple Silicon** · [Download the archive](https://github.com/teo-nex/Sky/releases/download/v0.1.0-beta.5.0.6/sky-native-0.1.0-beta.5.0.6-macos-arm64.tar.gz) · [Linux and Windows instructions](docs/sky-rs-port.md#build-and-install)
+**macOS on Apple Silicon** · [Download the archive](https://github.com/teo-nex/Sky/releases/download/v0.1.0-beta.5.0.7/sky-native-0.1.0-beta.5.0.7-macos-arm64.tar.gz) · [Linux and Windows instructions](docs/sky-rs-port.md#build-and-install)
 
 ```sh
-ARCHIVE=sky-native-0.1.0-beta.5.0.6-macos-arm64.tar.gz
-SKY="$HOME/.sky-native-5.0.6/bin/sky-rs"
+ARCHIVE=sky-native-0.1.0-beta.5.0.7-macos-arm64.tar.gz
+SKY="$HOME/.sky-native-5.0.7/bin/sky-rs"
 awk -v f="$ARCHIVE" '$2 == f {print}' SHA256SUMS | shasum -a 256 -c - &&
   mkdir -p sky-package && tar -xzf "$ARCHIVE" -C sky-package &&
-  ./sky-package/sky-rs install --prefix "$HOME/.sky-native-5.0.6" &&
+  ./sky-package/sky-rs install --prefix "$HOME/.sky-native-5.0.7" &&
   "$SKY" verify
 ```
 
@@ -46,7 +48,7 @@ After verification, run these commands in the same shell for ChatGPT and the mac
   "$SKY" agent-config
 ```
 
-Check that `doctor` reports `"ok": true`. For Codex, run `"$SKY" agent-config --codex` to register automatically. For other clients, add the printed MCP settings. Open a fresh session and look for `sky_delegate`. Sky 5.0.6 sends compact success receipts when Codex identifies itself over local MCP. Use `sky_result` with the same project and request ID for full usage and diagnostics. This does not start another worker.
+Check that `doctor` reports `"ok": true`. For Codex, run `"$SKY" agent-config --codex` to register automatically. For other clients, add the printed MCP settings. Open a fresh session and look for `sky_delegate`. Sky 5.0.7 sends compact success receipts when Codex identifies itself over local MCP. Use `sky_result` with the same project and request ID for full usage and diagnostics. This does not start another worker.
 
 In a Python project with `search.py` and `test_search.py`, try this request.
 

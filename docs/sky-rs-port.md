@@ -58,25 +58,25 @@ On `SUCCEEDED`, inspect the returned `verified_artifact` or open the candidate o
 
 ## Build and install
 
-Download the archive for your OS and the separate `SHA256SUMS` from the public release. The table gives the checksum command for each archive. Match its SHA-256 to the line with the exact archive name before extracting it. Run the install commands below from the extracted directory. Allow at least 5 GiB of free space on the installation volume for runs. [v5 Beta downloads](https://github.com/teo-nex/Sky/releases/tag/v0.1.0-beta.5.0.6) · [Latest release](https://github.com/teo-nex/Sky/releases/latest)
+Download the archive for your OS and the separate `SHA256SUMS` from the public release. The table gives the checksum command for each archive. Match its SHA-256 to the line with the exact archive name before extracting it. Run the install commands below from the extracted directory. Allow at least 5 GiB of free space on the installation volume for runs. [v5 Beta downloads](https://github.com/teo-nex/Sky/releases/tag/v0.1.0-beta.5.0.7) · [Latest release](https://github.com/teo-nex/Sky/releases/latest)
 
 | Platform | Check the downloaded archive |
 | --- | --- |
-| macOS Apple Silicon | `shasum -a 256 sky-native-0.1.0-beta.5.0.6-macos-arm64.tar.gz` |
-| Windows x64, PowerShell | `Get-FileHash -Algorithm SHA256 .\sky-native-0.1.0-beta.5.0.6-windows-x86_64.tar.gz` |
-| Linux x64 | `sha256sum sky-native-0.1.0-beta.5.0.6-linux-x86_64.tar.gz` |
+| macOS Apple Silicon | `shasum -a 256 sky-native-0.1.0-beta.5.0.7-macos-arm64.tar.gz` |
+| Windows x64, PowerShell | `Get-FileHash -Algorithm SHA256 .\sky-native-0.1.0-beta.5.0.7-windows-x86_64.tar.gz` |
+| Linux x64 | `sha256sum sky-native-0.1.0-beta.5.0.7-linux-x86_64.tar.gz` |
 
 On macOS or Linux, install and check the receipt in the same shell.
 
 ```sh
-SKY="$HOME/.sky-native-5.0.6/bin/sky-rs"
-./sky-rs install --prefix "$HOME/.sky-native-5.0.6" && "$SKY" verify
+SKY="$HOME/.sky-native-5.0.7/bin/sky-rs"
+./sky-rs install --prefix "$HOME/.sky-native-5.0.7" && "$SKY" verify
 ```
 
 In Windows PowerShell, keep this session open for setup.
 
 ```powershell
-$prefix = Join-Path $env:USERPROFILE '.sky-native-5.0.6'
+$prefix = Join-Path $env:USERPROFILE '.sky-native-5.0.7'
 $sky = Join-Path $prefix 'bin\sky-rs.exe'
 .\sky-rs.exe install --prefix $prefix
 if ($LASTEXITCODE -eq 0) { & $sky verify }
@@ -303,6 +303,32 @@ For direct ChatGPT and `loopback-responses`, Sky can retry a rejected HTTP 429 o
 Per-run receipts include reported cache writes and their 30-minute and 12-hour breakdown when available. `known_tokens` can recover usage from the event stream after an interrupted worker. A missing counter stays unknown. Input includes cached tokens. For the cost of a delegated task, add the parent client's usage at its own model rates. [Разбор квитанции и стоимости](RUN-DIAGNOSTICS.ru.md)
 
 ## Task and MCP commands
+
+### Prepare a single task
+
+A trusted host can bind a single request to a fixed local policy. Store an operator-owned JSON file outside the project with the fields `policy_sha256`, `request_id` and `task`. Hash the exact file bytes including the final newline. Supply both trusted files and their hashes at startup.
+
+```sh
+sky-rs serve --policy "$POLICY" --policy-sha256 "$POLICY_SHA" \
+  --prepared-request "$REQUEST" --prepared-sha256 "$REQUEST_SHA"
+```
+
+The worker starts when the client calls `sky_run {}`. A repeat with the same request ID and task returns the saved result. Use `sky_result {}` for the full receipt. This mode requires a local fixed policy without parent feedback or plan handoff. Keep the files and hashes under operator control.
+
+A host that already checks and imports candidates into an isolated copy can wrap its tools with [scripts/sky_delivery.py](../scripts/sky_delivery.py). The host must independently bind the verified receipt and file hashes to the intended copy before writing. The adapter requests the candidate, transfers it and runs the public check in sequence. Normal delegation still leaves the project unchanged. [Пример интеграции](QUICKSTART.ru.md#перенос-в-изолированную-копию-одним-вызовом)
+
+### Table calculations
+
+Workers can use `code_compute` on a granted CSV, TSV or JSON array of records with 1 to 96 rows. Use actual column names and unique IDs of up to 64 ASCII letters, digits, dots, hyphens or underscores. Measures are integers.
+
+- `knapsack(["id","group","cost","value"],100,2)` picks at least one entry, at most one per group. It allows a total cost of 100 including a gap of 2 between entries. Higher value wins, then lower total cost, then the lexicographically smallest sorted list of IDs. Costs must be positive. Use the ID column again as the group for independent entries.
+- `earliest_path(["id","from","to","depart","arrive"],"A","B",10,3,["X"])` starts at A at or after 10, allows at least 3 time units between legs and skips X. Each arrival must follow departure. Earliest arrival at B wins, then fewer legs, then the lexicographically smallest sequence of IDs. Use an empty list when nothing is excluded.
+
+Pass the original capacity and gap to `knapsack`. Three items costing 20, 30 and 40 with a gap of 2 use 94 units, leaving 6 of 100. Sky can flag a discrepancy in the used or remaining capacity even if the IDs agree.
+
+For each SQL call, supply the source in `path`. Query the `data` table using the column names from the file. For conditional expressions use `CASE WHEN … THEN … ELSE … END` or `iif(condition, yes, no)`.
+
+An infeasible query returns `null`. Input, computation and reply limits still apply. When a single JSON file written in full appears to disagree with the computed IDs or their order, Sky can ask the worker to review the result once within its remaining budget. Review does not guarantee a correct answer.
 
 ### Delegate a task through MCP
 
