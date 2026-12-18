@@ -34,6 +34,7 @@ pub struct Outcome {
     pub error: Option<String>,
 }
 
+mod aggregate_review;
 mod briefing;
 mod character_review;
 mod completion;

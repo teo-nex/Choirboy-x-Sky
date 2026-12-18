@@ -26,6 +26,7 @@ mod sql;
 type R<T> = Result<T, &'static str>;
 type EvalResult<T> = Result<T, Cow<'static, str>>;
 const SYNTAX: &str = "Invalid formula. Use name=expression; ...; final_expression.";
+const MISSING_DATA: &str = "The variable data is not bound. Include the granted file path in this code_compute call. Each call starts with fresh variables.";
 const TYPE: &str = "Invalid value, index, function, or number of arguments.";
 const MATH: &str = "Integer overflow or division by zero.";
 const LIMIT: &str = "Calculation exceeds the size, depth, or operation limit.";
@@ -62,6 +63,7 @@ const BINDING: &str = "let(name,value,body) needs a variable name other than x, 
 const MESSAGES: &[&str] = &[
     SYNTAX,
     TYPE,
+    MISSING_DATA,
     MATH,
     LIMIT,
     INPUT,
@@ -560,6 +562,7 @@ impl Eval<'_, '_> {
                 "x" => frame.x.cloned().ok_or(TYPE.into()),
                 "acc" => frame.acc.cloned().ok_or(TYPE.into()),
                 "i" => frame.i.map(|v| Value::Int(v as i128)).ok_or(TYPE.into()),
+                "data" => self.vars.get("data").cloned().ok_or(MISSING_DATA.into()),
                 key => self.vars.get(key).cloned().ok_or(TYPE.into()),
             },
             Expr::Index(v, k) => self.eval(*v, frame, d)?.index(&self.eval(*k, frame, d)?),
@@ -931,6 +934,20 @@ mod tests {
     }
 
     #[test]
+    fn unbound_data_explains_how_to_supply_a_source_on_each_call() {
+        let expr = "max(foldmap(data,zeros(2),acc[i]+x[i]))";
+        assert_eq!(run(expr), Err(MISSING_DATA.into()));
+        assert_eq!(run("data"), Err(MISSING_DATA.into()));
+        let bound = with_file(expr, "metrics.json", b"[[1,8],[6,2]]").unwrap();
+        assert_eq!(bound.as_i64(), Some(10));
+        assert_eq!(run("data=[4,5];sum(data)"), Err(MISSING_DATA.into()));
+        assert_eq!(run("values=[4,5];sum(values)").unwrap().as_i64(), Some(9));
+        assert_eq!(run("metadata"), Err(TYPE.into()));
+        assert_eq!(trusted_hint(Some(MISSING_DATA)), Some(MISSING_DATA));
+        assert_eq!(trusted_hint(Some(TYPE)), Some(TYPE));
+    }
+
+    #[test]
     fn foldmap_updates_each_vector_from_one_snapshot() {
         for (expr, expected) in [
             ("foldmap([1,2,4],zeros(4),if(i==0,x,acc[i-1]))", "[4,2,1,0]"),
@@ -1240,7 +1257,7 @@ mod tests {
             run(&format!("{}1{}", "(".repeat(40), ")".repeat(40))),
             Err(DEPTH_LIMIT.into())
         );
-        for expr in ["eval(7)", "open(1)", "data", "acc"] {
+        for expr in ["eval(7)", "open(1)", "acc"] {
             assert_eq!(run(expr), Err(TYPE.into()));
         }
         assert_eq!(run("range(129)"), Err(NUMBERS.into()));

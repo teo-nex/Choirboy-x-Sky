@@ -250,6 +250,8 @@ impl Session<'_> {
             && let Some(message) = self.citation_reminder(draft)
         {
             message
+        } else if let Some(message) = self.aggregate_reminder(draft) {
+            message
         } else if let Some(message) = self.character_reminder(draft) {
             message
         } else {
