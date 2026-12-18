@@ -23,9 +23,11 @@ jobs:
           persist-credentials: false
       - name: Test external harness adapters
         run: node --test scripts/ci/omp-sky-cache.test.mjs scripts/ci/sky-responses-ws.test.mjs scripts/ci/sky-cache-instructions.test.mjs
-      - name: Test offline PR review helper
+      - name: Test offline PR review and verified delivery helpers
         if: matrix.platform == 'linux-x86_64'
-        run: python3 -B scripts/test_prepare_pr_review.py
+        run: |
+          python3 -B scripts/test_prepare_pr_review.py
+          python3 -B scripts/test_sky_delivery.py
       - name: Check Rust formatting
         if: matrix.platform == 'linux-x86_64'
         run: cargo fmt --manifest-path crates/sky/Cargo.toml --all -- --check

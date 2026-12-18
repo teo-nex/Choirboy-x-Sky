@@ -318,6 +318,28 @@ fn exact_user_brief_is_sent_once_and_followup_is_kept() {
 }
 
 #[test]
+fn create_hint_only_for_outputs_outside_the_input_catalog() {
+    let mut task = draft();
+    task.inputs = vec!["spec.md".into()];
+    task.write_scope = vec!["page.md".into()];
+    let hint = |task: &Draft| {
+        let compiled =
+            compile_briefing_messages(task, &J::Array(vec![]), false, &Default::default());
+        compiled.as_array().unwrap()[0]
+            .get("content")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .contains("No write target appears in the input list")
+    };
+    assert!(hint(&task));
+    task.inputs.push("page.md".into());
+    assert!(!hint(&task));
+    task.write_scope.clear();
+    assert!(!hint(&task));
+}
+
+#[test]
 fn citation_guidance_is_scoped_to_sourced_json_deliverables() {
     let mut task = draft();
     let instructions = |task: &Draft| {

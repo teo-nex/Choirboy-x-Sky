@@ -12,7 +12,7 @@ pub(super) struct Corrections {
     incomplete: usize,
     report_requests: Option<u8>,
     pub(super) readonly_turn: Option<usize>,
-    pub(super) reviewed_attribution: bool,
+    pub(super) reviewed_evidence: bool,
 }
 
 impl Corrections {

@@ -369,7 +369,7 @@ impl Session<'_> {
         history_retained: bool,
     ) -> Result<bool, String> {
         use crate::parent_feedback::{self, Decision};
-        if history_retained && self.review_attribution(tools) {
+        if history_retained && self.review_evidence(tools) {
             return Ok(false);
         }
         let Submission::Parent(state) = self.submission else {

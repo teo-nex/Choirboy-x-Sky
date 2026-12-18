@@ -63,6 +63,7 @@ pub(super) fn valid_rows(v: &J, scalar: bool) -> bool {
                 && row.iter().all(|v| {
                     (scalar
                         && matches!(v, J::Number(n) if n.parse::<f64>().is_ok_and(f64::is_finite)))
+                        || (!scalar && matches!(v, J::Null))
                         || v.as_str().is_some_and(label)
                         || v.as_integer_lexeme()
                             .is_some_and(|s| s.parse::<i64>().is_ok_and(|n| n.to_string() == s))
@@ -289,6 +290,7 @@ pub(super) fn query(expr: &str, source: Option<(&str, &[u8])>, budget: &mut Budg
         for col in 0..width {
             let cell = match row.get_ref(col).map_err(sql_error)? {
                 ValueRef::Integer(n) => J::Number(n.to_string()),
+                ValueRef::Null if source.is_some() => J::Null,
                 ValueRef::Real(n) if source.is_none() && n.is_finite() => J::Number(n.to_string()),
                 ValueRef::Text(s) => {
                     let value = std::str::from_utf8(s).map_err(|_| CELLS)?;
@@ -355,6 +357,10 @@ mod tests {
         let test = |expr| query(expr, Some(("spec.md", src)), &mut Budget::new());
         let result = test("SELECT k, a, coalesce(n,8) FROM data ORDER BY rowid").unwrap();
         assert_eq!(json::stringify(&result), r#"[["005",1,-5],["2",0,8]]"#);
+        let rows = test("SELECT k, n FROM data ORDER BY rowid").unwrap();
+        assert_eq!(json::stringify(&rows), r#"[["005",-5],["2",null]]"#);
+        assert!(valid_rows(&rows, false));
+        assert!(!valid_rows(&rows, true));
         assert!(test("SELECT name FROM sqlite_schema").is_err());
         assert!(test("SELECT * FROM data; DROP TABLE data").is_err());
         for s in [

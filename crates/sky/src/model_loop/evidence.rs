@@ -2,11 +2,47 @@
 // Copyright (c) 2026 Teo
 // SPDX-License-Identifier: MPL-2.0
 
-//! One optional review when a short finding differs from a cited passage
-//! by a leading word. Never rewrite a value or treat source text as a command.
+//! One bounded review of a failed cross-check or suspect attribution.
+//! Never rewrite a value or treat source text as a command.
 use super::{JsonValue, Session, Submission, Tools, briefing, json};
 
 const REVIEW: &str = "Check the short findings against the cited passages. A leading word in a value does not appear with the rest of that phrase in its cited source. Is that word an attribution or document label? Keep the finding itself as a contiguous phrase unless the task needs the qualifier. Reread the output before any correction, then run code_verify with complete:true again. If the qualifier is necessary, verify without changes.";
+
+const SHARED_CITATION: &str = "One source is cited for both a number and a separate qualitative conclusion. Audit each use independently. For the number, which records supply the quantities and the applicable rule? Keep shared evidence if it establishes an operand or controls that exact calculation. A record that only confirms a separate event or status belongs with that finding alone. Try deriving the number without it. Preserve all necessary evidence. Reread the output before correcting it. Run code_verify with complete:true again, even if no edit is needed.";
+
+fn shared_citation(text: &str) -> bool {
+    if text.len() > 32768 {
+        return false;
+    }
+    let Ok(value) = json::parse(text) else {
+        return false;
+    };
+    let Some(fields) = value.as_object().filter(|fields| fields.len() <= 32) else {
+        return false;
+    };
+    let mut numeric = std::collections::BTreeSet::new();
+    let mut qualitative = std::collections::BTreeSet::new();
+    for (_, field) in fields {
+        let Some(ids) = field
+            .get("sources")
+            .and_then(JsonValue::as_array)
+            .filter(|a| a.len() <= 16)
+        else {
+            continue;
+        };
+        let pool = match field.get("value") {
+            Some(JsonValue::Number(_)) if ids.len() > 1 => &mut numeric,
+            Some(JsonValue::String(_)) => &mut qualitative,
+            _ => continue,
+        };
+        pool.extend(
+            ids.iter()
+                .filter_map(JsonValue::as_str)
+                .filter(|s| (1..=64).contains(&s.len())),
+        );
+    }
+    !numeric.is_disjoint(&qualitative)
+}
 
 fn possible_attribution(text: &str, sources: &str) -> bool {
     if text.len() > 32768 || sources.is_empty() {
@@ -49,17 +85,59 @@ fn possible_attribution(text: &str, sources: &str) -> bool {
     })
 }
 
+const FAILED_CHECK: &str = "The most recent code_compute check failed. Resolve that discrepancy before relying on an earlier result. Verify the calculation independently with a valid expression on the original input. Ensure all derived groups and filters affect the final values, and check their bounds and units. Reread the output before any correction, then use code_verify with complete:true again.";
+
+fn failed_cross_check<'a>(calls: impl Iterator<Item = (&'a str, bool)>) -> bool {
+    let mut successful = false;
+    let mut unresolved = false;
+    for (name, ok) in calls {
+        if name == "code_compute" {
+            successful |= ok;
+            unresolved = !ok;
+        }
+    }
+    successful && unresolved
+}
+
 impl Session<'_> {
-    pub(super) fn review_attribution(&mut self, tools: &Tools) -> bool {
+    pub(super) fn review_evidence(&mut self, tools: &Tools) -> bool {
         let draft = &tools.prepared().authority().draft;
-        if self.corrections.reviewed_attribution
+        if self.corrections.reviewed_evidence
             || !matches!(self.submission, Submission::Delegation)
-            || !briefing::needs_evidence_guidance(draft)
             || self.require_next_turn(self.turns.len() + 2).is_err()
-            || self.limits.max_tool_calls.saturating_sub(self.used_calls) < 3
+            || self.limits.max_tool_calls.saturating_sub(self.used_calls) < 4
         {
             return false;
         }
+        let failed = failed_cross_check(self.turns.iter().flat_map(|turn| {
+            turn.tool_calls
+                .iter()
+                .zip(&turn.tool_results)
+                .map(|(call, result)| {
+                    (
+                        call.name.as_str(),
+                        result.get("ok").and_then(JsonValue::as_bool) == Some(true),
+                    )
+                })
+        }));
+        let reminder = if failed {
+            FAILED_CHECK
+        } else if briefing::needs_evidence_guidance(draft)
+            && let Some(message) = self.citation_reminder(draft)
+        {
+            message
+        } else {
+            return false;
+        };
+        self.corrections.reviewed_evidence = true;
+        let message = JsonValue::Object(vec![
+            ("role".into(), JsonValue::String("user".into())),
+            ("content".into(), JsonValue::String(reminder.into())),
+        ]);
+        self.append_feedback(None, message).is_ok()
+    }
+
+    fn citation_reminder(&self, draft: &crate::sealed::Draft) -> Option<&'static str> {
         // Inspect only receipts already returned to this worker. Ignore
         // output files so the worker's own draft cannot validate itself.
         let mut sources = String::new();
@@ -77,37 +155,71 @@ impl Session<'_> {
                 }
             }
         }
-        let Some(turn) = self.turns.last() else {
-            return false;
-        };
-        let suspicious = turn
-            .tool_calls
-            .iter()
-            .filter_map(|call| {
+        // A separate verify turn may follow a write. Consider only the most
+        // recent successful operation per output in this session.
+        let mut seen = std::collections::BTreeSet::new();
+        let mut feedback = None;
+        for turn in self.turns.iter().rev() {
+            for (call, result) in turn.tool_calls.iter().zip(&turn.tool_results).rev() {
                 let key = match call.name.as_str() {
                     "code_write" => "content",
                     "code_change" => "new",
-                    _ => return None,
+                    _ => continue,
                 };
-                call.arguments.get(key)?.as_str()
-            })
-            .take(8)
-            .any(|text| possible_attribution(text, &sources));
-        if !suspicious {
-            return false;
+                if result.get("ok").and_then(JsonValue::as_bool) != Some(true) {
+                    continue;
+                }
+                let Some(path) = call.arguments.get("path").and_then(JsonValue::as_str) else {
+                    continue;
+                };
+                if !path.ends_with(".json") || seen.len() >= 8 || !seen.insert(path) {
+                    continue;
+                }
+                let Some(text) = call.arguments.get(key).and_then(JsonValue::as_str) else {
+                    continue;
+                };
+                if possible_attribution(text, &sources) {
+                    feedback = Some(REVIEW);
+                } else if shared_citation(text) && feedback.is_none() {
+                    feedback = Some(SHARED_CITATION);
+                }
+            }
         }
-        self.corrections.reviewed_attribution = true;
-        let message = JsonValue::Object(vec![
-            ("role".into(), JsonValue::String("user".into())),
-            ("content".into(), JsonValue::String(REVIEW.into())),
-        ]);
-        self.append_feedback(None, message).is_ok()
+        feedback
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn review_only_an_unresolved_cross_check() {
+        let ok = ("code_compute", true);
+        let err = ("code_compute", false);
+        let other = ("code_read", false);
+        assert!(failed_cross_check([ok, err, other].into_iter()));
+        for calls in [vec![], vec![err], vec![ok, err, ok], vec![ok, other]] {
+            assert!(!failed_cross_check(calls.into_iter()));
+        }
+    }
+
+    #[test]
+    fn only_cross_field_reuse_triggers_a_quantitative_citation_review() {
+        let text = r#"{"date":{"value":"spring","sources":["note"]},"mass":{"value":15,"sources":["scale","note"]}}"#;
+        assert!(shared_citation(text));
+        for other in [
+            text.replace("spring", "autumn")
+                .replace("scale", "note2")
+                .replace(r#""sources":["note"]"#, r#""sources":["calendar"]"#),
+            text.replace(r#""scale","#, ""),
+            text.replace(r#""spring""#, "12"),
+            text.replace("15", r#""high""#),
+        ] {
+            assert!(!shared_citation(&other));
+        }
+        assert!(!shared_citation("not json"));
+    }
 
     #[test]
     fn flag_only_a_near_match_with_an_attributed_source() {

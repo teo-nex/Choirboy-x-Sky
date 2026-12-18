@@ -145,7 +145,17 @@ pub(super) fn compile_briefing_messages(
         .iter()
         .any(|path| path.ends_with(".csv") || path.ends_with(".tsv"))
     {
-        system_instructions.push_str("\nFor tabular calculations, load code_compute and run a SQLite SELECT over the granted file (path, expr, table data). Compute grouped results in one query when possible and use the returned rows in the deliverable.");
+        system_instructions.push_str("\nFor tabular calculations, load code_compute and run a SQLite SELECT over the granted file (path, expr, table data). Compute grouped results in one query when possible and use the returned rows in the deliverable. Check that calculated groups, ranks and flags actually affect the final aggregation. Test the final values against physical bounds, units and duplicate-handling requirements.");
+    }
+    if !bounded_inputs
+        && !grouped_inputs
+        && !draft.write_scope.is_empty()
+        && draft
+            .write_scope
+            .iter()
+            .all(|path| !draft.inputs.contains(path))
+    {
+        system_instructions.push_str("\nNo write target appears in the input list. For a requested new file, use code_change create directly. Do not spend a read on a file known to be missing. If it already exists, read it before editing.");
     }
     if draft
         .inputs
