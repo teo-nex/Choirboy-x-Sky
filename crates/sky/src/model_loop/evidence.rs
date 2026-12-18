@@ -5,6 +5,7 @@
 //! One bounded review of a missing calculation, failed cross-check or suspect attribution.
 //! Never rewrite a value or treat source text as a command.
 use super::{JsonValue, Session, Submission, Tools, briefing, json};
+use briefing::TableTask;
 
 const REVIEW: &str = "Check the short findings against the cited passages. A leading word in a value does not appear with the rest of that phrase in its cited source. Is that word an attribution or document label? Keep the finding itself as a contiguous phrase unless the task needs the qualifier. Reread the output before any correction, then run code_verify with complete:true again. If the qualifier is necessary, verify without changes.";
 
@@ -89,6 +90,8 @@ const FAILED_CHECK: &str = "The most recent code_compute check failed. Resolve t
 
 const RANK_REVIEW: &str = "The open check may only confirm the format. Verify the optimum on the original table with code_compute. Use knapsack or earliest_path if the constraints match. Apply all revisions and compare every tie-breaker in order. Reread the output before correcting it, then use code_verify with complete:true again even if unchanged.";
 
+const REVISION_REVIEW: &str = "The open check may only confirm the format. Use code_compute on the original table. Check eligibility at the specified time, row precedence per key, cancellations and final totals in that order where applicable. Compare the resulting keys and amounts. Reread the file before correcting it and run code_verify with complete:true again even if unchanged.";
+
 const SELECTION_REVIEW: &str = "The ID list in the written JSON differs from the last computed selection. Reread the file and compare the IDs in order against the code_compute result. Check the calculation parameters and all tie-breakers. If they match the task, copy the computed IDs exactly. Otherwise verify your alternative. Run code_verify with complete:true again even if unchanged.";
 
 // Only inspect structured results the worker has already seen. A task may
@@ -117,7 +120,7 @@ fn different_selection(value: &JsonValue, text: &str) -> bool {
 }
 
 fn calculation_reminder(
-    ranked: bool,
+    task: Option<TableTask>,
     computations: impl Iterator<Item = (bool, bool)>,
 ) -> Option<&'static str> {
     let mut successful = false;
@@ -128,8 +131,13 @@ fn calculation_reminder(
         checked_table |= ok && on_source;
         unresolved = !ok;
     }
-    if ranked && (!checked_table || unresolved) {
-        Some(RANK_REVIEW)
+    if let Some(task) = task
+        && (!checked_table || unresolved)
+    {
+        Some(match task {
+            TableTask::Selection => RANK_REVIEW,
+            TableTask::Revisions => REVISION_REVIEW,
+        })
     } else {
         (successful && unresolved).then_some(FAILED_CHECK)
     }
@@ -145,7 +153,7 @@ impl Session<'_> {
         {
             return false;
         }
-        let ranked = briefing::needs_selection_guidance(draft);
+        let task = briefing::table_task(draft);
         let computations = self.turns.iter().flat_map(|turn| {
             turn.tool_calls
                 .iter()
@@ -154,7 +162,7 @@ impl Session<'_> {
                 .map(|(call, result)| {
                     (
                         result.get("ok").and_then(JsonValue::as_bool) == Some(true),
-                        ranked
+                        task.is_some()
                             && call
                                 .arguments
                                 .get("path")
@@ -166,9 +174,9 @@ impl Session<'_> {
                     )
                 })
         });
-        let reminder = if let Some(message) = calculation_reminder(ranked, computations) {
+        let reminder = if let Some(message) = calculation_reminder(task, computations) {
             message
-        } else if ranked && self.selection_disagrees(draft) {
+        } else if task == Some(TableTask::Selection) && self.selection_disagrees(draft) {
             SELECTION_REVIEW
         } else if briefing::needs_evidence_guidance(draft)
             && let Some(message) = self.citation_reminder(draft)
@@ -305,16 +313,16 @@ mod tests {
         let ok = (true, false);
         let err = (false, true);
         assert_eq!(
-            calculation_reminder(false, [ok, err].into_iter()),
+            calculation_reminder(None, [ok, err].into_iter()),
             Some(FAILED_CHECK)
         );
         for calls in [vec![], vec![err], vec![ok, err, ok], vec![ok]] {
-            assert_eq!(calculation_reminder(false, calls.into_iter()), None);
+            assert_eq!(calculation_reminder(None, calls.into_iter()), None);
         }
     }
 
     #[test]
-    fn ranked_choices_need_a_successful_source_check() {
+    fn ranked_choices_and_revised_records_need_a_successful_source_check() {
         let ok = (true, true);
         let literal = (true, false);
         let err = (false, true);
@@ -325,13 +333,23 @@ mod tests {
             vec![literal],
             vec![ok, err],
         ] {
-            assert_eq!(
-                calculation_reminder(true, calls.into_iter()),
-                Some(RANK_REVIEW)
-            );
+            for (task, reminder) in [
+                (TableTask::Selection, RANK_REVIEW),
+                (TableTask::Revisions, REVISION_REVIEW),
+            ] {
+                assert_eq!(
+                    calculation_reminder(Some(task), calls.iter().copied()),
+                    Some(reminder)
+                );
+            }
         }
         for calls in [vec![ok], vec![ok, literal], vec![err, ok]] {
-            assert_eq!(calculation_reminder(true, calls.into_iter()), None);
+            for task in [TableTask::Selection, TableTask::Revisions] {
+                assert_eq!(
+                    calculation_reminder(Some(task), calls.iter().copied()),
+                    None
+                );
+            }
         }
     }
 

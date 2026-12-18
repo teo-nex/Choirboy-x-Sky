@@ -367,6 +367,46 @@ fn ranked_choices_only_hint_for_a_tabular_decision() {
 }
 
 #[test]
+fn revised_record_guidance_only_for_a_versioned_table_report() {
+    let mut d = draft();
+    let prompt = |d: &Draft| {
+        let compiled = compile_briefing_messages(d, &J::Array(vec![]), false, &Default::default());
+        compiled.as_array().unwrap()[0]
+            .get("content")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let hinted = |d: &Draft| prompt(d).contains("ROW_NUMBER() OVER");
+    d.requirements[0].text =
+        "Sum units at the cutoff. Keep the highest revision per shipment, then latest upload."
+            .into();
+    d.inputs.push("ledger.tsv".into());
+    assert!(!hinted(&d));
+    d.write_scope = vec!["totals.json".into()];
+    assert!(hinted(&d));
+    assert!(!prompt(&d).contains("foldmap("));
+    d.requirements[0].text = "Выбери последнюю версию каждой записи и посчитай итог.".into();
+    assert!(hinted(&d));
+    d.requirements[0].text = "Report the latest release version in package metadata.".into();
+    assert!(!hinted(&d));
+    d.requirements[0].text = "Round each conversion rate at the cutoff date.".into();
+    assert!(!hinted(&d));
+    d.requirements[0].text = "Use the latest revision per account. Tie-break by date.".into();
+    assert!(hinted(&d));
+    d.requirements[0].text = "Sum amounts for the newest version of each item.".into();
+    d.inputs = vec!["totals.json".into(), "notes.md".into()];
+    assert!(!hinted(&d));
+    d.inputs.push("ledger.json".into());
+    assert!(hinted(&d));
+    d.requirements[0].text =
+        "Find the earliest connection. Apply the latest revision of each trip first.".into();
+    assert!(!hinted(&d));
+    assert!(prompt(&d).contains("earliest_path("));
+}
+
+#[test]
 fn citation_guidance_is_scoped_to_sourced_json_deliverables() {
     let mut task = draft();
     let instructions = |task: &Draft| {

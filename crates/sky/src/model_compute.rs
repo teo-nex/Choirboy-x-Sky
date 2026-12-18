@@ -1088,6 +1088,21 @@ mod tests {
     }
 
     #[test]
+    fn revised_record_query_filters_before_ranking_and_totals_only_survivors() {
+        let data = b"sku,seq,at,state,units\nz,1,7,live,90\nb,2,2,live,-3\nb,2,4,live,5\na,2,3,void,6\na,1,4,live,11\nc,1,2,live,8\nc,3,8,void,4\nc,4,4,draft,0\n";
+        let query = "WITH versions AS (
+            SELECT sku, state, units, ROW_NUMBER() OVER (
+                PARTITION BY sku ORDER BY seq DESC, at DESC
+            ) AS rn FROM data WHERE at <= 4 AND state != 'draft'
+        ) SELECT sku, units, SUM(units) OVER () FROM versions
+          WHERE rn = 1 AND state != 'void' ORDER BY sku";
+        assert_eq!(
+            sql::query(query, Some(("ledger.csv", data)), &mut Budget::new()).unwrap(),
+            json::parse(r#"[["b",5,13],["c",8,13]]"#).unwrap()
+        );
+    }
+
+    #[test]
     fn oversized_sql_result_reports_the_bound_and_accepts_an_aggregate() {
         let csv = format!("qty\n{}", "1\n".repeat(129));
         let input = Some(("rows.csv", csv.as_bytes()));

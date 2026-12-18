@@ -75,6 +75,16 @@ const SELECTION_GUIDANCE: &str = concat!(
     "For other objectives use a nonrecursive SQLite SELECT over data. Check every tie-breaker independently of the public format check."
 );
 
+const REVISION_GUIDANCE: &str = concat!(
+    "\nFor versioned records, use code_compute on the original table before writing. ",
+    "Apply eligibility filters (including the exact time boundary) before ranking. ",
+    "Use SQLite ROW_NUMBER() OVER (PARTITION BY key ORDER BY priority DESC, time DESC) ",
+    "on data, adapting the columns, directions and precedence to the task. ",
+    "If a winning cancellation invalidates a key, discard it after ranking. ",
+    "Return small rows of final keys and amounts with SUM(amount) OVER () if needed. ",
+    "Use those rows to check the output. Avoid JSON aggregation functions."
+);
+
 pub(super) fn source_table(draft: &crate::sealed::Draft, path: &str) -> bool {
     [".csv", ".tsv", ".json"]
         .iter()
@@ -82,32 +92,84 @@ pub(super) fn source_table(draft: &crate::sealed::Draft, path: &str) -> bool {
         && !draft.write_scope.iter().any(|p| p == path)
 }
 
-pub(super) fn needs_selection_guidance(draft: &crate::sealed::Draft) -> bool {
-    draft.write_scope.iter().any(|p| p.ends_with(".json"))
-        && draft.inputs.iter().any(|p| source_table(draft, p))
-        && draft.requirements.iter().any(|r| {
-            let text = r.text.to_lowercase();
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum TableTask {
+    Selection,
+    Revisions,
+}
+
+pub(super) fn table_task(draft: &crate::sealed::Draft) -> Option<TableTask> {
+    if !draft.write_scope.iter().any(|p| p.ends_with(".json"))
+        || !draft.inputs.iter().any(|p| source_table(draft, p))
+    {
+        return None;
+    }
+    let mut revision = false;
+    let mut tie_break = false;
+    for r in &draft.requirements {
+        let text = r.text.to_lowercase();
+        let mentions = |words: &[&str]| words.iter().any(|m| text.contains(m));
+        if mentions(&[
+            "maximiz",
+            "maximis",
+            "minimiz",
+            "minimis",
+            "earliest",
+            "fewest ",
+            "highest total",
+            "maximum total",
+            "максимиз",
+            "минимиз",
+            "раннее прибытие",
+            "раньше всех",
+        ]) {
+            return Some(TableTask::Selection);
+        }
+        // A tie-break can also decide which revision applies to each key.
+        tie_break |= mentions(&["among ties", "break ties", "tie-break", "при равенстве"]);
+        let versioned = text.split(|c: char| !c.is_alphabetic()).any(|word| {
             [
-                "maximiz",
-                "maximis",
-                "minimiz",
-                "minimis",
-                "earliest",
-                "fewest ",
-                "highest total",
-                "maximum total",
-                "among ties",
-                "break ties",
-                "tie-break",
-                "максимиз",
-                "минимиз",
-                "при равенстве",
-                "раннее прибытие",
-                "раньше всех",
+                "revision",
+                "supersed",
+                "version",
+                "редакци",
+                "ревизи",
+                "верси",
             ]
             .iter()
-            .any(|m| text.contains(m))
-        })
+            .any(|prefix| word.starts_with(prefix))
+        });
+        revision |= versioned
+            && mentions(&[
+                "latest",
+                "newest",
+                "most recent",
+                "highest",
+                "largest",
+                "as of",
+                "cutoff",
+                "последн",
+                "новейш",
+                "старш",
+                "на момент",
+            ])
+            && mentions(&[
+                "each ",
+                " per ",
+                "group by",
+                "supersed",
+                "record",
+                "rows",
+                "кажд",
+                "запис",
+                "строк",
+            ]);
+    }
+    if revision && draft.write_scope.len() == 1 {
+        Some(TableTask::Revisions)
+    } else {
+        tie_break.then_some(TableTask::Selection)
+    }
 }
 
 pub(super) fn compile_briefing_messages(
@@ -188,9 +250,11 @@ pub(super) fn compile_briefing_messages(
             system_instructions.push_str(SELECTIVE_INPUT_GUIDANCE);
         }
     }
-    let ranked = needs_selection_guidance(draft);
-    if ranked {
+    let table_task = table_task(draft);
+    if table_task == Some(TableTask::Selection) {
         system_instructions.push_str(SELECTION_GUIDANCE);
+    } else if table_task == Some(TableTask::Revisions) {
+        system_instructions.push_str(REVISION_GUIDANCE);
     } else if draft
         .inputs
         .iter()
@@ -208,7 +272,7 @@ pub(super) fn compile_briefing_messages(
     {
         system_instructions.push_str("\nNo write target appears in the input list. For a requested new file, use code_change create directly. Do not spend a read on a file known to be missing. If it already exists, read it before editing.");
     }
-    if !ranked
+    if table_task.is_none()
         && draft
             .inputs
             .iter()
