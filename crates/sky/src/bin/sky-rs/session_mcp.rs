@@ -319,7 +319,7 @@ fn tools(base: &Path, grants: &SessionGrants, client: sky::mcp_server::ClientGui
                                 (
                                     "description",
                                     util::s(
-                                        "One argv command per string (POSIX quoting, no .git).",
+                                        "One executable command per string (argv with POSIX quoting, no .git).",
                                     ),
                                 ),
                             ]),
@@ -1158,6 +1158,16 @@ mod tests {
                     .as_str()
                     .unwrap()
                     .contains(&selection::MAX_TASK_CHARS.to_string())
+            );
+            let checks = properties.get("checks").unwrap();
+            assert_eq!(checks.get("maxItems").unwrap().as_u64(), Some(16));
+            assert!(
+                checks
+                    .get("description")
+                    .unwrap()
+                    .as_str()
+                    .unwrap()
+                    .contains("executable")
             );
             let create = properties.get("create").unwrap();
             assert!(
