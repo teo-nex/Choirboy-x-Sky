@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -140,6 +141,7 @@ def exercise(binary, root):
         evidence.write_bytes(before)
     hit()
     copy = root / "identical.md"
+    original_mode = stat.S_IMODE(report.stat().st_mode)
     copy.write_bytes(report.read_bytes())
     report.unlink()
     miss()
@@ -148,6 +150,10 @@ def exercise(binary, root):
         miss()
         report.unlink()
     report.write_bytes(b"# damaged\n")
+    # Recreating a file under a restrictive umask can change its recorded mode.
+    # Restore the mode so this miss tests the content digest alone.
+    if os.name == "posix":
+        report.chmod(original_mode)
     miss()
     report.write_bytes(copy.read_bytes())
     hit()
