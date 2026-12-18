@@ -386,11 +386,15 @@ fn revised_record_guidance_only_for_a_versioned_table_report() {
     assert!(!hinted(&d));
     d.write_scope = vec!["totals.json".into()];
     assert!(hinted(&d));
+    for bound in ["time <= T", "time < T", "time >= T", "time > T"] {
+        assert!(prompt(&d).contains(bound), "missing time predicate {bound}");
+    }
     assert!(!prompt(&d).contains("foldmap("));
     d.requirements[0].text = "Выбери последнюю версию каждой записи и посчитай итог.".into();
     assert!(hinted(&d));
     d.requirements[0].text = "Report the latest release version in package metadata.".into();
     assert!(!hinted(&d));
+    assert!(!prompt(&d).contains("time <= T"));
     d.requirements[0].text = "Round each conversion rate at the cutoff date.".into();
     assert!(!hinted(&d));
     d.requirements[0].text = "Use the latest revision per account. Tie-break by date.".into();

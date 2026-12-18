@@ -77,7 +77,11 @@ const SELECTION_GUIDANCE: &str = concat!(
 
 const REVISION_GUIDANCE: &str = concat!(
     "\nFor versioned records, use code_compute on the original table before writing. ",
-    "Apply eligibility filters (including the exact time boundary) before ranking. ",
+    "Apply eligibility filters before ranking. A snapshot at time T includes history through T ",
+    "(time <= T). Exclude future records. Strictly before means time < T. ",
+    "For a start bound use time >= T, or time > T for strictly after. ",
+    "Respect both ends of a window and use equality for exact matches. ",
+    "Check the predicate against rows on either side of the boundary. ",
     "Use SQLite ROW_NUMBER() OVER (PARTITION BY key ORDER BY priority DESC, time DESC) ",
     "on data, adapting the columns, directions and precedence to the task. ",
     "If a winning cancellation invalidates a key, discard it after ranking. ",
