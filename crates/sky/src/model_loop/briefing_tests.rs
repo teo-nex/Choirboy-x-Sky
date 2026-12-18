@@ -340,6 +340,33 @@ fn create_hint_only_for_outputs_outside_the_input_catalog() {
 }
 
 #[test]
+fn ranked_choices_only_hint_for_a_tabular_decision() {
+    let mut d = draft();
+    let prompt = |d: &Draft| {
+        let msgs = compile_briefing_messages(d, &J::Array(vec![]), false, &Default::default());
+        msgs.as_array().unwrap()[0]
+            .get("content")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    d.inputs.push("offers.tsv".into());
+    d.requirements[0].text = "Maximize the combined benefit. Resolve ties by cost and ID.".into();
+    assert!(!prompt(&d).contains("knapsack("));
+    d.write_scope = vec!["proposal.json".into()];
+    assert!(prompt(&d).contains("knapsack("));
+    d.requirements[0].text = "Choose the earliest arrival, then fewest stops.".into();
+    assert!(prompt(&d).contains("earliest_path("));
+    d.requirements[0].text = "Sum the costs by category.".into();
+    assert!(!prompt(&d).contains("earliest_path("));
+    d.requirements[0].text = "Максимизируй стоимость. При равенстве выбери меньший вес.".into();
+    assert!(prompt(&d).contains("knapsack("));
+    d.inputs.pop();
+    assert!(!prompt(&d).contains("knapsack("));
+}
+
+#[test]
 fn citation_guidance_is_scoped_to_sourced_json_deliverables() {
     let mut task = draft();
     let instructions = |task: &Draft| {

@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Teo
 // SPDX-License-Identifier: MPL-2.0
 
-//! One bounded review of a failed cross-check or suspect attribution.
+//! One bounded review of a missing calculation, failed cross-check or suspect attribution.
 //! Never rewrite a value or treat source text as a command.
 use super::{JsonValue, Session, Submission, Tools, briefing, json};
 
@@ -87,16 +87,25 @@ fn possible_attribution(text: &str, sources: &str) -> bool {
 
 const FAILED_CHECK: &str = "The most recent code_compute check failed. Resolve that discrepancy before relying on an earlier result. Verify the calculation independently with a valid expression on the original input. Ensure all derived groups and filters affect the final values, and check their bounds and units. Reread the output before any correction, then use code_verify with complete:true again.";
 
-fn failed_cross_check<'a>(calls: impl Iterator<Item = (&'a str, bool)>) -> bool {
+const RANK_REVIEW: &str = "The open check may only confirm the format. Verify the optimum on the original table with code_compute. Use knapsack or earliest_path if the constraints match. Apply all revisions and compare every tie-breaker in order. Reread the output before correcting it, then use code_verify with complete:true again even if unchanged.";
+
+fn calculation_reminder(
+    ranked: bool,
+    computations: impl Iterator<Item = (bool, bool)>,
+) -> Option<&'static str> {
     let mut successful = false;
+    let mut checked_table = false;
     let mut unresolved = false;
-    for (name, ok) in calls {
-        if name == "code_compute" {
-            successful |= ok;
-            unresolved = !ok;
-        }
+    for (ok, on_source) in computations {
+        successful |= ok;
+        checked_table |= ok && on_source;
+        unresolved = !ok;
     }
-    successful && unresolved
+    if ranked && (!checked_table || unresolved) {
+        Some(RANK_REVIEW)
+    } else {
+        (successful && unresolved).then_some(FAILED_CHECK)
+    }
 }
 
 impl Session<'_> {
@@ -109,19 +118,29 @@ impl Session<'_> {
         {
             return false;
         }
-        let failed = failed_cross_check(self.turns.iter().flat_map(|turn| {
+        let ranked = briefing::needs_selection_guidance(draft);
+        let computations = self.turns.iter().flat_map(|turn| {
             turn.tool_calls
                 .iter()
                 .zip(&turn.tool_results)
+                .filter(|(call, _)| call.name == "code_compute")
                 .map(|(call, result)| {
                     (
-                        call.name.as_str(),
                         result.get("ok").and_then(JsonValue::as_bool) == Some(true),
+                        ranked
+                            && call
+                                .arguments
+                                .get("path")
+                                .and_then(JsonValue::as_str)
+                                .is_some_and(|path| {
+                                    briefing::source_table(draft, path)
+                                        && draft.inputs.iter().any(|p| p == path)
+                                }),
                     )
                 })
-        }));
-        let reminder = if failed {
-            FAILED_CHECK
+        });
+        let reminder = if let Some(message) = calculation_reminder(ranked, computations) {
+            message
         } else if briefing::needs_evidence_guidance(draft)
             && let Some(message) = self.citation_reminder(draft)
         {
@@ -195,12 +214,36 @@ mod tests {
 
     #[test]
     fn review_only_an_unresolved_cross_check() {
-        let ok = ("code_compute", true);
-        let err = ("code_compute", false);
-        let other = ("code_read", false);
-        assert!(failed_cross_check([ok, err, other].into_iter()));
-        for calls in [vec![], vec![err], vec![ok, err, ok], vec![ok, other]] {
-            assert!(!failed_cross_check(calls.into_iter()));
+        let ok = (true, false);
+        let err = (false, true);
+        assert_eq!(
+            calculation_reminder(false, [ok, err].into_iter()),
+            Some(FAILED_CHECK)
+        );
+        for calls in [vec![], vec![err], vec![ok, err, ok], vec![ok]] {
+            assert_eq!(calculation_reminder(false, calls.into_iter()), None);
+        }
+    }
+
+    #[test]
+    fn ranked_choices_need_a_successful_source_check() {
+        let ok = (true, true);
+        let literal = (true, false);
+        let err = (false, true);
+        for calls in [
+            vec![],
+            vec![err],
+            vec![err, literal],
+            vec![literal],
+            vec![ok, err],
+        ] {
+            assert_eq!(
+                calculation_reminder(true, calls.into_iter()),
+                Some(RANK_REVIEW)
+            );
+        }
+        for calls in [vec![ok], vec![ok, literal], vec![err, ok]] {
+            assert_eq!(calculation_reminder(true, calls.into_iter()), None);
         }
     }
 

@@ -62,6 +62,53 @@ pub(super) fn needs_evidence_guidance(draft: &crate::sealed::Draft) -> bool {
     })
 }
 
+const SELECTION_GUIDANCE: &str = concat!(
+    "\nFor a ranked decision, read the headers and all modifiers. Load code_compute and use the original table path before writing. ",
+    "When the objectives match, use these exact expr forms with JSON arguments and actual column names:\n",
+    r#"knapsack(["id","group","cost","value"],capacity,gap)"#,
+    " chooses a nonempty set, at most one per group (repeat the ID column for independent items). ",
+    "Integer cost > 0, gap >= 0 between items. Maximizes value, then minimizes used capacity, then sorted IDs. Returns ids, value, used, remaining.\n",
+    r#"earliest_path(["id","from","to","depart","arrive"],"start","end",ready,wait,[])"#,
+    " allows departure >= ready and transfers >= arrival + wait. Replace [] with the final excluded IDs after applying updates. ",
+    "Minimizes arrival, then legs, then ID sequence. Returns ids, arrival. Both accept up to 96 rows and return null if infeasible.\n",
+    "For other objectives use a nonrecursive SQLite SELECT over data. Check every tie-breaker independently of the public format check."
+);
+
+pub(super) fn source_table(draft: &crate::sealed::Draft, path: &str) -> bool {
+    [".csv", ".tsv", ".json"]
+        .iter()
+        .any(|ext| path.ends_with(ext))
+        && !draft.write_scope.iter().any(|p| p == path)
+}
+
+pub(super) fn needs_selection_guidance(draft: &crate::sealed::Draft) -> bool {
+    draft.write_scope.iter().any(|p| p.ends_with(".json"))
+        && draft.inputs.iter().any(|p| source_table(draft, p))
+        && draft.requirements.iter().any(|r| {
+            let text = r.text.to_lowercase();
+            [
+                "maximiz",
+                "maximis",
+                "minimiz",
+                "minimis",
+                "earliest",
+                "fewest ",
+                "highest total",
+                "maximum total",
+                "among ties",
+                "break ties",
+                "tie-break",
+                "максимиз",
+                "минимиз",
+                "при равенстве",
+                "раннее прибытие",
+                "раньше всех",
+            ]
+            .iter()
+            .any(|m| text.contains(m))
+        })
+}
+
 pub(super) fn compile_briefing_messages(
     draft: &crate::sealed::Draft,
     original_messages: &JsonValue,
@@ -140,7 +187,10 @@ pub(super) fn compile_briefing_messages(
             system_instructions.push_str(SELECTIVE_INPUT_GUIDANCE);
         }
     }
-    if draft
+    let ranked = needs_selection_guidance(draft);
+    if ranked {
+        system_instructions.push_str(SELECTION_GUIDANCE);
+    } else if draft
         .inputs
         .iter()
         .any(|path| path.ends_with(".csv") || path.ends_with(".tsv"))
@@ -157,10 +207,11 @@ pub(super) fn compile_briefing_messages(
     {
         system_instructions.push_str("\nNo write target appears in the input list. For a requested new file, use code_change create directly. Do not spend a read on a file known to be missing. If it already exists, read it before editing.");
     }
-    if draft
-        .inputs
-        .iter()
-        .any(|p| p.ends_with(".md") || p.ends_with(".txt") || p.ends_with(".json"))
+    if !ranked
+        && draft
+            .inputs
+            .iter()
+            .any(|p| p.ends_with(".md") || p.ends_with(".txt") || p.ends_with(".json"))
     {
         system_instructions.push_str(concat!(
             "\nWhen the answer requires calculations over a JSON array, use code_compute on the original granted path before writing. ",

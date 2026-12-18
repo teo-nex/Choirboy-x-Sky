@@ -178,6 +178,63 @@ fn code_compute_uses_only_admitted_bytes_and_consumes_one_call() {
 }
 
 #[test]
+fn ranked_choices_keep_the_source_receipt_and_apply_all_ties() {
+    let parent = std::env::temp_dir().canonicalize().unwrap();
+    let cancel = AtomicBool::new(false);
+    for (bytes, expr, expected) in [
+        (
+            "sku,dept,units,gain\nQ,e,5,8\nJ,f,5,7\nA,e,5,8\nB,g,11,15\nY,a,12,15\n",
+            r#"knapsack(["sku","dept","units","gain"],12,1)"#,
+            r#"{"ids":["A","J"],"value":15,"used":11,"remaining":1}"#,
+        ),
+        (
+            "key,s,t,d,a\nB,m,z,12,16\nX,p,z,3,14\nQ,p,t,2,4\nC,t,m,5,8\nA,p,m,1,11\n",
+            r#"earliest_path(["key","s","t","d","a"],"p","z",1,1,["X"])"#,
+            r#"{"ids":["A","B"],"arrival":16}"#,
+        ),
+    ] {
+        let (_fixture, mut tools) =
+            Fixture::with_named_source(&parent, "input.csv", bytes.as_bytes());
+        let args = JsonValue::Object(vec![
+            ("path".into(), JsonValue::String("input.csv".into())),
+            ("expr".into(), JsonValue::String(expr.into())),
+        ]);
+        let raw = format!(
+            r#"{{"id":"rank","tool":"code_compute","arguments":{}}}"#,
+            json::stringify(&args)
+        );
+        let denied = tools.dispatch(&raw.replace("input.csv", "other.csv"), &cancel);
+        assert_eq!(
+            denied.get("code").and_then(JsonValue::as_str),
+            Some("DENIED")
+        );
+        let reply = tools.dispatch(&raw, &cancel);
+        assert_eq!(
+            reply.get("value"),
+            Some(&json::parse(expected).unwrap()),
+            "{reply:?}"
+        );
+        assert_eq!(
+            reply.get("sha256").and_then(JsonValue::as_str),
+            Some(crate::sha256::hex(bytes.as_bytes()).as_str())
+        );
+        let call = crate::stream_turn::ToolCall {
+            index: 0,
+            name: "code_compute".into(),
+            id: "rank".into(),
+            arguments: args,
+        };
+        assert_eq!(
+            crate::model_tool_result::project(&call, &reply, &[], 192000).unwrap(),
+            reply
+        );
+        assert_eq!(tools.used(), 2);
+        assert!(!tools.has_fresh_read("input.csv"));
+        assert!(!tools.is_terminal());
+    }
+}
+
+#[test]
 fn expired_request_blocks_core_mutation_and_packaging() {
     let (_fixture, mut tools) = Fixture::open();
     let cancel = AtomicBool::new(false);

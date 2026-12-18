@@ -38,7 +38,7 @@ pub(super) fn is_query(expr: &str) -> bool {
         && !rest.trim_start().starts_with('=')
 }
 
-fn label(s: &str) -> bool {
+pub(super) fn label(s: &str) -> bool {
     (1..=64).contains(&s.len())
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))

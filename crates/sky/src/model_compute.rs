@@ -17,6 +17,8 @@ mod input;
 mod packed;
 #[path = "model_compute_rotation.rs"]
 mod rotation;
+#[path = "model_compute_selection.rs"]
+mod selection;
 #[path = "model_compute_sql.rs"]
 mod sql;
 
@@ -81,6 +83,9 @@ const MESSAGES: &[&str] = &[
     BINDING,
     packed::FORM,
     rotation::FORM,
+    selection::FORM,
+    selection::TABLE,
+    selection::SIZE,
     sql::QUERY,
     sql::FORM,
     sql::JSON_FORM,
@@ -159,6 +164,10 @@ pub(crate) fn dispatch(session: &mut Session, id: &str, args: &J) -> J {
     }
     let mut receipt = Vec::new();
     let mut vars = BTreeMap::new();
+    let selection = selection::requested(expr);
+    if selection && path.is_none() {
+        return invalid(selection::FORM);
+    }
     let query = sql::is_query(expr);
     let mut tabular = (query && path.is_none()).then(|| sql::query(expr, None, &mut budget));
     if let Some(path) = path {
@@ -173,7 +182,14 @@ pub(crate) fn dispatch(session: &mut Session, id: &str, args: &J) -> J {
                 return error_response(Some(id), "INTEGRITY_ERROR");
             }
         };
-        if query {
+        if selection {
+            tabular = Some(selection::evaluate(
+                expr,
+                path,
+                &snapshot.bytes,
+                &mut budget,
+            ));
+        } else if query {
             tabular = Some(sql::query(expr, Some((path, &snapshot.bytes)), &mut budget));
         } else {
             match input::load(path, &snapshot.bytes, &mut budget) {
@@ -861,6 +877,8 @@ pub(crate) fn validate_success(call: &crate::stream_turn::ToolCall, result: &J) 
         path.is_none() && rotation::evaluate(expr).as_ref() == Ok(value)
     } else if packed::requested(expr) {
         path.is_none() && packed::pack(expr).as_ref() == Ok(value)
+    } else if selection::requested(expr) {
+        path.is_some() && selection::valid_answer(expr, value)
     } else if sql::is_query(expr) {
         sql::valid_rows(value, path.is_none())
     } else {
