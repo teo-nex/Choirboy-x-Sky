@@ -244,6 +244,8 @@ fn command_spec(command: &str) -> Option<CommandSpec> {
                 "target",
                 "policy",
                 "policy-sha256",
+                "prepared-request",
+                "prepared-sha256",
                 "allow-model",
                 "max-context-bytes",
             ],
@@ -680,7 +682,12 @@ Remove a project integration or revoke a content-addressed policy.
         "serve" => {
             r#"usage: sky-rs serve [-h] (--policy PATH --policy-sha256 HASH | --session-projects) [--standalone] [--compact-replies]
 
-Or: sky-rs serve --target NAME [--target NAME ...]\nRun the headless MCP stdio server. stdout contains only protocol messages.
+Or: sky-rs serve --target NAME [--target NAME ...]
+Run the headless MCP stdio server. stdout contains only protocol messages.
+Fixed policy only:
+  --prepared-request FILE --prepared-sha256 HASH
+      Bind one operator-supplied JSON request (policy_sha256, request_id, task).
+      sky_run takes no arguments and returns a compact receipt. No auto-apply.
 Session options:
   --allow-model NAME           permit this worker model override (repeatable)
   --max-context-bytes N        session context ceiling in bytes (default: 192000, max: 512000)
@@ -885,6 +892,13 @@ fn dispatch(command: &str, opts: &Opts) -> Result<i32, String> {
     if command == "__model-worker" {
         return Ok(worker::run(opts));
     }
+    let prepared = opts.one("prepared-request").is_some() || opts.one("prepared-sha256").is_some();
+    if command == "serve"
+        && prepared
+        && (opts.one("target").is_some() || opts.flag("session-projects"))
+    {
+        return Err("Prepared requests require a fixed local policy".into());
+    }
     if command == "serve" && opts.one("target").is_some() {
         return remote::serve(&base_path(opts)?, opts);
     }
@@ -905,6 +919,19 @@ fn dispatch(command: &str, opts: &Opts) -> Result<i32, String> {
             .one("policy-sha256")
             .ok_or("serve requires --policy <path> --policy-sha256 <sha>")?;
         let binary = std::env::current_exe().map_err(|e| e.to_string())?;
+        if prepared {
+            return sky::mcp_server::serve_standalone_prepared(
+                Path::new(policy),
+                sha,
+                binary,
+                Path::new(
+                    opts.one("prepared-request")
+                        .ok_or("Missing --prepared-request")?,
+                ),
+                opts.one("prepared-sha256")
+                    .ok_or("Missing --prepared-sha256")?,
+            );
+        }
         return Ok(sky::mcp_server::serve_standalone_with_replies(
             Path::new(policy),
             sha,

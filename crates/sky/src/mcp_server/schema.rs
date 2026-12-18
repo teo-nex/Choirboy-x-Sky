@@ -102,6 +102,28 @@ pub fn tools_list_json() -> JsonValue {
     tools_for_client(ClientGuide::Codex)
 }
 
+pub(super) fn prepared_tools() -> JsonValue {
+    let tools = [
+        (
+            "sky_run",
+            "Run the pinned task once. Wait for checked candidate.",
+        ),
+        ("sky_status", "Check progress."),
+        ("sky_result", "Read the full receipt."),
+        ("sky_cancel", "Cancel this task."),
+        ("sky_policy", "Read operator scope and limits."),
+    ];
+    object(vec![(
+        "tools",
+        JsonValue::Array(
+            tools
+                .into_iter()
+                .map(|(name, desc)| tool_schema(name, desc, vec![], &[]))
+                .collect(),
+        ),
+    )])
+}
+
 pub(super) fn tools_for_client(guide: ClientGuide) -> JsonValue {
     let id_prop = || {
         object(vec![

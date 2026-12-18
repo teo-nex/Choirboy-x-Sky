@@ -413,6 +413,47 @@ fn registered_worker_verifies_a_candidate_and_rejects_changed_pins() {
     let full_result = parsed_receipt(fixed_call(entry, "sky_result", r#"{"request_id":"first"}"#));
     assert_eq!(full_result.get("verified_artifact"), Some(artifact));
     assert!(full_result.get("final").is_some());
+    // The operator binds a completed job. Neither replay nor retrieval may
+    // create another model request, and the caller cannot select a new job.
+    let prepared_file = base.join("prepared-request.json");
+    let text = format!(
+        r#"{{"request_id":"first","task":"Create answer.md containing OK","policy_sha256":"{hash}"}}"#
+    );
+    fs::write(&prepared_file, &text).unwrap();
+    let mut args = entry.get("args").unwrap().as_array().unwrap().clone();
+    args.extend([
+        JsonValue::String("--prepared-request".into()),
+        JsonValue::String(prepared_file.to_str().unwrap().into()),
+        JsonValue::String("--prepared-sha256".into()),
+        JsonValue::String(sky::sha256::hex(text.as_bytes())),
+    ]);
+    let prepared = JsonValue::Object(vec![
+        ("command".into(), entry.get("command").unwrap().clone()),
+        ("args".into(), JsonValue::Array(args)),
+    ]);
+    let replay = parsed_receipt(fixed_call(&prepared, "sky_run", "{}"));
+    assert_eq!(
+        replay.get("state").and_then(JsonValue::as_str),
+        Some("SUCCEEDED")
+    );
+    assert_eq!(
+        replay.get("candidate_receipt_sha256"),
+        receipt.get("candidate_receipt_sha256")
+    );
+    assert!(replay.get("usage").is_none());
+    let retrieved = parsed_receipt(fixed_call(&prepared, "sky_result", "{}"));
+    assert_eq!(retrieved.get("final"), full_result.get("final"));
+    for (name, args) in [
+        ("sky_run", r#"{"task":"override"}"#),
+        ("sky_submit", "{}"),
+        ("sky_cancel", r#"{"request_id":"other"}"#),
+    ] {
+        let (rejected, _) = fixed_call(&prepared, name, args);
+        assert_eq!(
+            rejected.get("isError").and_then(JsonValue::as_bool),
+            Some(true)
+        );
+    }
     assert_eq!(
         artifact.get("sha256").unwrap().as_str().unwrap(),
         sky::sha256::hex(b"OK")
