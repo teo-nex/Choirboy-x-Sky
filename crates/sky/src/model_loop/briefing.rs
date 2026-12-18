@@ -35,7 +35,10 @@ const EVIDENCE_GUIDANCE: &str = concat!(
     "same equation and its authority still hold, omit it. For example, proof of payment ",
     "supports payment status but adds nothing to a subtotal established by line items. ",
     "Keep this review internal. Use the primary source's exact wording for short labels ",
-    "when compatible with the requested format."
+    "when compatible with the requested format. Extract the event or finding as a ",
+    "contiguous phrase. Keep names of sources, speakers and document headings out of ",
+    "the value. For each numeric field, exclude records merely confirming a related ",
+    "transaction unless they establish a term or determine which rule applies."
 );
 
 fn needs_evidence_guidance(draft: &crate::sealed::Draft) -> bool {
@@ -143,6 +146,19 @@ pub(super) fn compile_briefing_messages(
         .any(|path| path.ends_with(".csv") || path.ends_with(".tsv"))
     {
         system_instructions.push_str("\nFor tabular calculations, load code_compute and run a SQLite SELECT over the granted file (path, expr, table data). Compute grouped results in one query when possible and use the returned rows in the deliverable.");
+    }
+    if draft
+        .inputs
+        .iter()
+        .any(|p| p.ends_with(".md") || p.ends_with(".txt") || p.ends_with(".json"))
+    {
+        system_instructions.push_str(concat!(
+            "\nWhen the answer requires calculations over a JSON array, use code_compute on the original granted path before writing. ",
+            "It reads the final JSON array in a .md or .txt brief directly, even beyond a truncated preview. ",
+            "For flat objects use a SQLite SELECT over data. JSON null is SQL NULL, booleans are 0/1 and rowid is input order. ",
+            "For lists use integer formulas on data. Nested map rebinds x and i, so save outer values with let(name,x,body). ",
+            "Use zeros(n) for a zero vector and range(n) only for indices. Use the actual tool result, not a mental estimate."
+        ));
     }
     if draft.write_scope.iter().any(|path| path.ends_with(".gltf")) {
         system_instructions.push_str("\nFor a new glTF transform animation, use code_change action gltf_track on the current scene. ");

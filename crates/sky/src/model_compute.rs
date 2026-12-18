@@ -88,6 +88,11 @@ const MESSAGES: &[&str] = &[
     sql::RESULT_SIZE,
     sql::WORK,
     sql::COLUMNS,
+    sql::TABLE_QUERY,
+    sql::OBJECT_FORM,
+    sql::SOURCE_FORM,
+    input::TRAILING_ARRAY,
+    input::RECORDS,
 ];
 
 pub(crate) fn trusted_hint(message: Option<&str>) -> Option<&str> {
@@ -200,6 +205,7 @@ enum Value {
     Text(Rc<str>),
     List(Rc<[Value]>, usize),
     Row(Rc<BTreeMap<Rc<str>, Value>>, usize),
+    Null,
     Other,
 }
 
@@ -609,6 +615,25 @@ impl Eval<'_, '_> {
                     Ok(Value::Int(a ^ b))
                 }
                 ("len", [v]) => Ok(Value::Int(self.eval(*v, frame, d)?.list()?.len() as i128)),
+                ("zeros", [size]) => {
+                    let size = self.eval(*size, frame, d)?.int()?;
+                    let n = usize::try_from(size).map_err(|_| LIST_SIZE)?;
+                    self.budget.cells(n)?;
+                    Ok(list(vec![Value::Int(0); n])?)
+                }
+                ("min" | "max", [first, rest @ ..]) if !rest.is_empty() => {
+                    let mut best = self.eval(*first, frame, d)?.int()?;
+                    self.budget.charge(rest.len())?;
+                    for arg in rest {
+                        let next = self.eval(*arg, frame, d)?.int()?;
+                        best = if *f == "min" {
+                            best.min(next)
+                        } else {
+                            best.max(next)
+                        };
+                    }
+                    Ok(Value::Int(best))
+                }
                 ("sum" | "min" | "max", [v]) => {
                     let value = self.eval(*v, frame, d)?;
                     let items = value.list()?;
@@ -865,6 +890,30 @@ mod tests {
     }
 
     #[test]
+    fn worksheet_extrema_and_zero_state_are_bounded() {
+        assert_eq!(
+            json::stringify(&run("[min(8,-1,7),max(-8,-5),max([1,4]),sum(zeros(0))]").unwrap()),
+            "[-1,-5,4,0]"
+        );
+        assert_eq!(
+            json::stringify(&run("fold([3,5,4],zeros(2),set(acc,i%2,max(acc[i%2],x)))").unwrap()),
+            "[4,5]"
+        );
+        for bad in [
+            "min()",
+            "min([])",
+            "max(1)",
+            "max(1,[2])",
+            "max(5,1/0)",
+            "zeros(-1)",
+            "zeros(2049)",
+        ] {
+            assert!(run(bad).is_err(), "{bad}");
+        }
+        assert_eq!(run("map(range(128),zeros(1024))"), Err(CELL_LIMIT.into()));
+    }
+
+    #[test]
     fn code_compute_bindings_comparisons_and_sequential_expressions() {
         for (expr, want) in [
             ("q=3; if(q=3,7,0)", "7"),
@@ -1004,6 +1053,52 @@ mod tests {
             with_file("sum(data.items)", "input.json", bytes).unwrap(),
             J::Number("10".into())
         );
+    }
+
+    #[test]
+    fn literal_array_selection_is_anchored_and_uses_the_same_limits() {
+        for text in [
+            "[1,2]",
+            "Plan [a,b]. Costs: [1,2]\n",
+            "values = [1,2]",
+            "Ввод\n [1,2]",
+        ] {
+            assert_eq!(
+                with_file("sum(data)", "brief.txt", text.as_bytes()).unwrap(),
+                J::Number("3".into())
+            );
+        }
+        let text = br#"text: [{"n":7,"s":"[\\] \"x\""},{"n":5,"s":"]"}]"#;
+        assert_eq!(
+            with_file("sum(map(data,x.n))", "readme.md", text).unwrap(),
+            J::Number("12".into())
+        );
+        for s in [
+            "[1,2] extra",
+            "row: [[1,2]",
+            "[3] then: [oops]",
+            "f(x)[1,2]",
+            "x: [1,]",
+        ] {
+            assert_eq!(
+                with_file("len(data)", "readme.md", s.as_bytes()),
+                Err(input::TRAILING_ARRAY.into()),
+                "{s}"
+            );
+        }
+        assert_eq!(
+            with_file("len(data)", "readme.rs", b"[5]"),
+            Err(INPUT.into())
+        );
+        assert_eq!(
+            with_file("len(data)", "big.txt", &vec![b'a'; SOURCE_BYTES + 1]),
+            Err(SOURCE_SIZE.into())
+        );
+        assert_eq!(
+            trusted_hint(Some(input::TRAILING_ARRAY)),
+            Some(input::TRAILING_ARRAY)
+        );
+        assert_eq!(trusted_hint(Some("untrusted")), None);
     }
 
     #[test]

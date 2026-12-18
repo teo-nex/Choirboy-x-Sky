@@ -8,6 +8,47 @@ use super::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
+pub(super) const TRAILING_ARRAY: &str = "For .md or .txt, supply a final JSON array on its own line or after a colon or equals sign. Otherwise use a literal list in expr without path.";
+pub(super) const RECORDS: &str = "SQL needs a nonempty array of flat objects with identical keys and integer, boolean, string or null fields. For nested arrays use a formula on data.";
+
+// Locate one final literal in linear time. Never use an earlier example if
+// the last literal is malformed. The JSON parser still validates the bytes.
+fn trailing_array(text: &str) -> R<J> {
+    let text = text.trim_end();
+    if !text.ends_with(']') {
+        return Err(TRAILING_ARRAY);
+    }
+    let mut depth = 0usize;
+    let mut quoted = false;
+    for (pos, byte) in text.bytes().enumerate().rev() {
+        match byte {
+            b'"' => {
+                let slash_count = text.as_bytes()[..pos]
+                    .iter()
+                    .rev()
+                    .take_while(|&&b| b == b'\\')
+                    .count();
+                if slash_count.is_multiple_of(2) {
+                    quoted = !quoted;
+                }
+            }
+            b']' if !quoted => depth += 1,
+            b'[' if !quoted => {
+                depth = depth.checked_sub(1).ok_or(TRAILING_ARRAY)?;
+                if depth == 0 {
+                    let prefix = text[..pos].trim_end_matches([' ', '\t']);
+                    if prefix.is_empty() || prefix.ends_with([':', '=', '\n', '\r']) {
+                        return crate::json::parse(&text[pos..]).map_err(|_| TRAILING_ARRAY);
+                    }
+                    return Err(TRAILING_ARRAY);
+                }
+            }
+            _ => {}
+        }
+    }
+    Err(TRAILING_ARRAY)
+}
+
 pub(super) fn load(path: &str, bytes: &[u8], budget: &mut Budget) -> R<Value> {
     if bytes.len() > SOURCE_BYTES {
         return Err(SOURCE_SIZE);
@@ -16,6 +57,7 @@ pub(super) fn load(path: &str, bytes: &[u8], budget: &mut Budget) -> R<Value> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     match path.rsplit('.').next() {
         Some("json") => convert(&crate::json::parse(text).map_err(|_| INPUT)?, budget, 0),
+        Some("md" | "txt") => convert(&trailing_array(text)?, budget, 0),
         Some("csv") => list(table(text, ',', budget)?.rows),
         Some("tsv") => list(table(text, '\t', budget)?.rows),
         _ => Err(INPUT),
@@ -41,7 +83,7 @@ fn convert(v: &J, budget: &mut Budget, depth: usize) -> R<Value> {
             .and_then(|n| n.parse().ok())
             .map(Value::Int)
             .unwrap_or(Value::Other),
-        J::Null => Value::Other,
+        J::Null => Value::Null,
         J::Array(a) => {
             budget.cells(a.len())?;
             list(
@@ -70,6 +112,35 @@ fn convert(v: &J, budget: &mut Budget, depth: usize) -> R<Value> {
 pub(super) struct Table {
     pub(super) headers: Vec<Rc<str>>,
     pub(super) rows: Vec<Value>,
+}
+
+pub(super) fn records(path: &str, bytes: &[u8], budget: &mut Budget) -> R<Table> {
+    let data = load(path, bytes, budget)?;
+    let Value::List(items, _) = data else {
+        return Err(super::sql::OBJECT_FORM);
+    };
+    let Some(Value::Row(first, _)) = items.first() else {
+        return Err(RECORDS);
+    };
+    if first.is_empty() || first.keys().any(|key| key.is_empty()) {
+        return Err(RECORDS);
+    }
+    for item in items.iter() {
+        let Value::Row(row, _) = item else {
+            return Err(RECORDS);
+        };
+        if !row.keys().eq(first.keys())
+            || row
+                .values()
+                .any(|v| !matches!(v, Value::Text(_) | Value::Int(_) | Value::Null))
+        {
+            return Err(RECORDS);
+        }
+    }
+    Ok(Table {
+        headers: first.keys().cloned().collect(),
+        rows: items.to_vec(),
+    })
 }
 
 pub(super) fn table(text: &str, separator: char, budget: &mut Budget) -> R<Table> {
