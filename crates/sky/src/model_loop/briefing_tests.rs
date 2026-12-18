@@ -360,6 +360,17 @@ fn ranked_choices_only_hint_for_a_tabular_decision() {
     d.requirements[0].text = "Choose the earliest arrival, then fewest stops.".into();
     assert!(prompt(&d).contains("earliest_path("));
     assert!(!prompt(&d).contains("final status per ID"));
+    d.requirements[0].text += " Read the last statement.";
+    assert!(!prompt(&d).contains("final status per ID"));
+    for rule in [
+        "Last state per service applies.",
+        "The latest state overrides older changes.",
+        "Учитывай последнее состояние каждого рейса.",
+    ] {
+        d.requirements[0].text = format!("Choose the earliest arrival. {rule}");
+        assert!(prompt(&d).contains("final status per ID"));
+    }
+    d.requirements[0].text = "Choose the earliest arrival.".into();
     d.requirements[0].text += " The latest status replaces the previous one.";
     assert!(prompt(&d).contains("final status per ID"));
     d.requirements[0].text =

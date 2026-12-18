@@ -105,6 +105,19 @@ pub(super) enum TableTask {
 pub(super) fn ordered_updates(draft: &crate::sealed::Draft) -> bool {
     draft.requirements.iter().any(|r| {
         let words = r.text.to_lowercase();
+        let mut previous = "";
+        for word in words
+            .split(|c: char| !c.is_alphabetic())
+            .filter(|w| !w.is_empty())
+        {
+            if matches!(
+                (previous, word),
+                ("last" | "latest", "state") | ("последнее", "состояние")
+            ) {
+                return true;
+            }
+            previous = word;
+        }
         [
             "chronological",
             "last status",
@@ -329,7 +342,7 @@ pub(super) fn compile_briefing_messages(
     if table_task == Some(TableTask::Selection) {
         system_instructions.push_str(SELECTION_GUIDANCE);
         if ordered_updates(draft) {
-            system_instructions.push_str("\nFor last-status-wins updates, keep one final status per ID before computing exclusions. A later activation restores a cancelled ID. Exclude only IDs still inactive at the end, plus any independent restrictions.");
+            system_instructions.push_str("\nFor last-status-wins updates, keep one final status per ID before computing exclusions. Read the whole log in order. A later 'on' reactivates an ID previously marked 'off'. Only exclude IDs still inactive at the end, plus any independent restrictions. Pass that list as the final JSON array in earliest_path. Recheck ties using the full ID sequence.");
         }
     } else if table_task == Some(TableTask::Revisions) {
         system_instructions.push_str(REVISION_GUIDANCE);
