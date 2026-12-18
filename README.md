@@ -6,6 +6,8 @@ Sky lets an agent delegate a coding task with a list of files it can change and 
 
 **New in v5** — keep the project and its dependencies on a Linux server. Your agent can run on a Mac, select a named SSH target and review the result without a local clone. The server controls file access, checks and job limits.
 
+**5.0.8 source build** · For a single-file fix, give Sky a [package pattern](docs/sky-rs-port.md#delegate-a-task-through-mcp) and optionally a literal that identifies the file. Pinned checks stay read-only even inside the package. Antigravity receives the file limit before editing. Thanks to [tohumi](https://github.com/tohumi) for [#94](https://github.com/teo-nex/Sky/pull/94), [#95](https://github.com/teo-nex/Sky/pull/95) and [#96](https://github.com/teo-nex/Sky/pull/96).
+
 **New in 5.0.7** · MCP workers get one chance to finish after a text-only stop. The [Responses adapter](docs/sky-rs-port.md#chatgpt-cache-diagnostics) reuses a worker key and handles short rate limits. A [Rust check image](docs/sky-rs-port.md#rust-formatting-checks-on-nixos-and-other-linux-hosts) supports Edition 2024.
 
 Workers can [compare selections and routes](docs/sky-rs-port.md#table-calculations) on an approved table and double-check the IDs in a JSON answer. Hosts can also [prepare one task](docs/sky-rs-port.md#prepare-a-single-task) before the model runs.
