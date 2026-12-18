@@ -59,12 +59,16 @@ impl Stage {
             )?;
             files.insert(name.clone(), original.sha256.clone());
         }
-        let brief = sky::json::stringify(&obj(vec![
+        let mut brief = obj(vec![
             ("task", s(&plan.task_text)),
             ("inputs", util::strings(&visible)),
             ("writable", util::strings(&plan.scope.writable)),
             ("create", util::strings(&plan.scope.creates)),
-        ]));
+        ]);
+        if let Some(limit) = plan.max_changed_files {
+            util::set_field(&mut brief, "max_changed_files", util::n(limit as u64));
+        }
+        let brief = sky::json::stringify(&brief);
         util::write_new(&work.path().join(BRIEF), brief.as_bytes(), 0o600)?;
         files.insert(BRIEF.into(), sha256::hex(brief.as_bytes()));
         Ok(Self {
@@ -170,6 +174,7 @@ impl Run<'_> {
             &exe,
             stage.work.path(),
             &plan.config.model,
+            plan.max_changed_files,
             report,
             self.deadline(),
             || {
