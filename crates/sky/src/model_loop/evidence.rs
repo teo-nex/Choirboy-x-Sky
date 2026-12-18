@@ -89,6 +89,33 @@ const FAILED_CHECK: &str = "The most recent code_compute check failed. Resolve t
 
 const RANK_REVIEW: &str = "The open check may only confirm the format. Verify the optimum on the original table with code_compute. Use knapsack or earliest_path if the constraints match. Apply all revisions and compare every tie-breaker in order. Reread the output before correcting it, then use code_verify with complete:true again even if unchanged.";
 
+const SELECTION_REVIEW: &str = "The ID list in the written JSON differs from the last computed selection. Reread the file and compare the IDs in order against the code_compute result. Check the calculation parameters and all tie-breakers. If they match the task, copy the computed IDs exactly. Otherwise verify your alternative. Run code_verify with complete:true again even if unchanged.";
+
+// Only inspect structured results the worker has already seen. A task may
+// rename the ID field or legitimately transform the result, so ask the worker
+// to check a discrepancy once. Never substitute values into a file here.
+fn different_selection(value: &JsonValue, text: &str) -> bool {
+    let Some(ids) = value.get("ids").and_then(JsonValue::as_array) else {
+        return false;
+    };
+    if text.len() > 32768 {
+        return false;
+    }
+    let Ok(JsonValue::Object(fields)) = json::parse(text) else {
+        return false;
+    };
+    let mut list_seen = false;
+    for (_, field) in &fields {
+        if let Some(items) = field.as_array() {
+            if items == ids {
+                return false;
+            }
+            list_seen |= items.iter().all(|item| item.as_str().is_some());
+        }
+    }
+    list_seen
+}
+
 fn calculation_reminder(
     ranked: bool,
     computations: impl Iterator<Item = (bool, bool)>,
@@ -141,6 +168,8 @@ impl Session<'_> {
         });
         let reminder = if let Some(message) = calculation_reminder(ranked, computations) {
             message
+        } else if ranked && self.selection_disagrees(draft) {
+            SELECTION_REVIEW
         } else if briefing::needs_evidence_guidance(draft)
             && let Some(message) = self.citation_reminder(draft)
         {
@@ -154,6 +183,47 @@ impl Session<'_> {
             ("content".into(), JsonValue::String(reminder.into())),
         ]);
         self.append_feedback(None, message).is_ok()
+    }
+
+    fn selection_disagrees(&self, draft: &crate::sealed::Draft) -> bool {
+        let [target] = draft.write_scope.as_slice() else {
+            return false;
+        };
+        let mut computed = None;
+        let mut written = None;
+        for turn in &self.turns {
+            for (call, result) in turn.tool_calls.iter().zip(&turn.tool_results) {
+                if result.get("ok").and_then(JsonValue::as_bool) != Some(true) {
+                    continue;
+                }
+                let path = call.arguments.get("path").and_then(JsonValue::as_str);
+                if call.name == "code_compute"
+                    && path.is_some_and(|p| briefing::source_table(draft, p))
+                    && let Some(value) = result.get("value")
+                    && (value.get("ids").is_some() || value == &JsonValue::Null)
+                {
+                    computed = Some(value);
+                }
+                if path == Some(target.as_str()) {
+                    // A patch fragment cannot establish the complete output.
+                    written = match call.name.as_str() {
+                        "code_write" => call.arguments.get("content"),
+                        "code_change"
+                            if call.arguments.get("action").and_then(JsonValue::as_str)
+                                == Some("create") =>
+                        {
+                            call.arguments.get("new")
+                        }
+                        "code_change" => None,
+                        _ => continue,
+                    }
+                    .and_then(JsonValue::as_str);
+                }
+            }
+        }
+        computed
+            .zip(written)
+            .is_some_and(|(v, t)| different_selection(v, t))
     }
 
     fn citation_reminder(&self, draft: &crate::sealed::Draft) -> Option<&'static str> {
@@ -211,6 +281,24 @@ impl Session<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ranked_choices_check_the_final_ordered_list_against_the_receipt() {
+        let value = json::parse(r#"{"ids":["K","P"],"arrival":21}"#).unwrap();
+        let conflict = |text| different_selection(&value, text);
+        assert!(conflict(r#"{"via":["P","K"],"time":21}"#));
+        assert!(conflict(r#"{"chosen":["K","Q"],"time":21}"#));
+        assert!(conflict(r#"{"journey":[],"time":21}"#));
+        assert!(!conflict(r#"{"hops":["K","P"],"tick":21}"#));
+        assert!(!conflict(r#"{"omit":["Q"],"hops":["K","P"]}"#));
+        assert!(!conflict(r#"{"tick":21}"#));
+        assert!(!conflict(r#"{"costs":[2,4]}"#));
+        assert!(!conflict("not a JSON file"));
+        assert!(!different_selection(
+            &JsonValue::Null,
+            r#"{"chosen":["P"]}"#
+        ));
+    }
 
     #[test]
     fn review_only_an_unresolved_cross_check() {

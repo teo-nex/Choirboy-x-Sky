@@ -71,6 +71,7 @@ const SELECTION_GUIDANCE: &str = concat!(
     r#"earliest_path(["id","from","to","depart","arrive"],"start","end",ready,wait,[])"#,
     " allows departure >= ready and transfers >= arrival + wait. Replace [] with the final excluded IDs after applying updates. ",
     "Minimizes arrival, then legs, then ID sequence. Returns ids, arrival. Both accept up to 96 rows and return null if infeasible.\n",
+    "Check the parameters against the task. If they match, copy the returned ids exactly in order, even when the output field has a different name. ",
     "For other objectives use a nonrecursive SQLite SELECT over data. Check every tie-breaker independently of the public format check."
 );
 
