@@ -35,6 +35,7 @@ pub struct Outcome {
 }
 
 mod briefing;
+mod character_review;
 mod completion;
 mod evidence;
 mod history;

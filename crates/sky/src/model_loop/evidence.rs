@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Teo
 // SPDX-License-Identifier: MPL-2.0
 
-//! One bounded review of a missing calculation, failed cross-check or suspect attribution.
+//! One bounded review of an apparent discrepancy in the worker's own evidence.
 //! Never rewrite a value or treat source text as a command.
 use super::{JsonValue, Session, Submission, Tools, briefing, json};
 use briefing::TableTask;
@@ -250,6 +250,8 @@ impl Session<'_> {
             && let Some(message) = self.citation_reminder(draft)
         {
             message
+        } else if let Some(message) = self.character_reminder(draft) {
+            message
         } else {
             return false;
         };
@@ -261,12 +263,38 @@ impl Session<'_> {
         self.append_feedback(None, message).is_ok()
     }
 
+    // A patch fragment cannot establish the complete output. A later successful
+    // partial update invalidates an earlier write, even across a verify turn.
+    pub(super) fn last_full_write(&self, target: &str) -> Option<&str> {
+        for turn in self.turns.iter().rev() {
+            for (call, result) in turn.tool_calls.iter().zip(&turn.tool_results).rev() {
+                if result.get("ok").and_then(JsonValue::as_bool) != Some(true)
+                    || call.arguments.get("path").and_then(JsonValue::as_str) != Some(target)
+                {
+                    continue;
+                }
+                let key = match call.name.as_str() {
+                    "code_write" => "content",
+                    "code_change"
+                        if call.arguments.get("action").and_then(JsonValue::as_str)
+                            == Some("create") =>
+                    {
+                        "new"
+                    }
+                    "code_change" => return None,
+                    _ => continue,
+                };
+                return call.arguments.get(key).and_then(JsonValue::as_str);
+            }
+        }
+        None
+    }
+
     fn selection_reminder(&self, draft: &crate::sealed::Draft) -> Option<&'static str> {
         let [target] = draft.write_scope.as_slice() else {
             return None;
         };
         let mut computed = None;
-        let mut written = None;
         for turn in &self.turns {
             for (call, result) in turn.tool_calls.iter().zip(&turn.tool_results) {
                 if result.get("ok").and_then(JsonValue::as_bool) != Some(true) {
@@ -279,21 +307,6 @@ impl Session<'_> {
                     && (value.get("ids").is_some() || value == &JsonValue::Null)
                 {
                     computed = Some((call, value));
-                }
-                if path == Some(target.as_str()) {
-                    // A patch fragment cannot establish the complete output.
-                    written = match call.name.as_str() {
-                        "code_write" => call.arguments.get("content"),
-                        "code_change"
-                            if call.arguments.get("action").and_then(JsonValue::as_str)
-                                == Some("create") =>
-                        {
-                            call.arguments.get("new")
-                        }
-                        "code_change" => None,
-                        _ => continue,
-                    }
-                    .and_then(JsonValue::as_str);
                 }
             }
         }
@@ -325,7 +338,7 @@ impl Session<'_> {
                 return Some(UPDATES_REVIEW);
             }
         }
-        written
+        self.last_full_write(target)
             .filter(|text| different_selection(value, text))
             .map(|_| SELECTION_REVIEW)
     }
