@@ -77,9 +77,13 @@ fn create_registration(base: &Path, opts: &Opts, attached: bool) -> Result<JsonV
         &build,
     )?;
     // Resolve against the registration snapshot, not a second read of the
-    // directory. Check inputs outside the source set cannot become writable.
+    // directory. Discovery excludes pinned checks from both source set modes.
     if let Some(literal) = opts.one("session-edit-contains") {
         writes.push(selected.unique_match(&reads, literal)?);
+    } else if opts.one("max-changed-files").is_some() {
+        for name in &reads {
+            selected.source_text(name)?;
+        }
     }
     let scope = selection::validate_scope(&project, &selected, &writes, &creates, scoped)?;
     let mut check_inputs = Vec::new();

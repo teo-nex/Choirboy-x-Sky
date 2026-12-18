@@ -822,13 +822,14 @@ fn session_source_set_reserves_exact_paths_and_never_rescans_on_replay() {
     fs::write(project.join("pkg/lib.py"), "def parse(): pass").unwrap();
     fs::write(project.join("pkg/util.py"), "# helpers").unwrap();
     fs::write(project.join("check.py"), "# def parse(").unwrap();
+    fs::write(project.join("pkg/test.py"), "# def parse(").unwrap();
     install(&base);
     cli(&base, "setup", &["--model", "fixture", "--engine", "host"]);
     // As in the grant test, reserve a policy but stop before inference.
     fs::write(base.join("runtime/engine.json"), r#"{"engine":"docker"}"#).unwrap();
     let project_json = json::stringify(&JsonValue::String(project.to_str().unwrap().into()));
     let call = format!(
-        r#"{{"name":"sky_delegate","arguments":{{"project":{project_json},"request_id":"r","task":"Fix parse","source_set":{{"files":"pkg/*.py","edit_contains":"def parse("}},"check_inputs":["check.py"],"checks":["python3 check.py"],"max_context_bytes":1}}}}"#
+        r#"{{"name":"sky_delegate","arguments":{{"project":{project_json},"request_id":"r","task":"Fix parse","source_set":{{"files":"pkg/*.py","edit_contains":"def parse("}},"check_inputs":["check.py","pkg/test.py"],"checks":["python3 check.py"],"max_context_bytes":1}}}}"#
     );
     let mut client = SessionClient::open(&base);
     let error = |reply: JsonValue| {
@@ -855,13 +856,20 @@ fn session_source_set_reserves_exact_paths_and_never_rescans_on_replay() {
     );
     assert_eq!(
         policy.get("scoped_inputs"),
-        Some(&json::parse(r#"["check.py","pkg/lib.py","pkg/util.py"]"#).unwrap())
+        Some(&json::parse(r#"["check.py","pkg/lib.py","pkg/test.py","pkg/util.py"]"#).unwrap())
     );
     assert!(
         policy
             .get("check_inputs")
             .unwrap()
             .get("check.py")
+            .is_some()
+    );
+    assert!(
+        policy
+            .get("check_inputs")
+            .unwrap()
+            .get("pkg/test.py")
             .is_some()
     );
     assert!(policy.get("source_set").is_none());
@@ -877,8 +885,9 @@ fn session_source_set_reserves_exact_paths_and_never_rescans_on_replay() {
     fs::create_dir(project.join("pkg2")).unwrap();
     fs::write(project.join("pkg2/a.py"), "a = 1").unwrap();
     fs::write(project.join("pkg2/b.py"), "b = 2").unwrap();
+    fs::write(project.join("pkg2/test.py"), "# pinned").unwrap();
     let wide = format!(
-        r#"{{"name":"sky_delegate","arguments":{{"project":{project_json},"request_id":"wide","task":"Fix a module","source_set":{{"files":"pkg2/*.py"}},"check_inputs":["check.py"],"checks":["python3 check.py"],"max_context_bytes":1}}}}"#
+        r#"{{"name":"sky_delegate","arguments":{{"project":{project_json},"request_id":"wide","task":"Fix a module","source_set":{{"files":"pkg2/*.py"}},"check_inputs":["check.py","pkg2/test.py"],"checks":["python3 check.py"],"max_context_bytes":1}}}}"#
     );
     let mut client = SessionClient::open(&base);
     let listed = client.rpc(0, "tools/list", "{}");
@@ -896,6 +905,28 @@ fn session_source_set_reserves_exact_paths_and_never_rescans_on_replay() {
     assert!(
         error(client.rpc(2, "tools/call", &wide)).contains("Contract rejected during preflight")
     );
+    let explicit = wide
+        .replace(r#""request_id":"wide""#, r#""request_id":"conflict""#)
+        .replace(
+            r#""source_set":{"files":"pkg2/*.py"}"#,
+            r#""write":["pkg2/test.py"]"#,
+        );
+    assert!(
+        error(client.rpc(3, "tools/call", &explicit)).contains("Check input must be read-only")
+    );
+    let pinned_only = wide
+        .replace(r#""request_id":"wide""#, r#""request_id":"pinned""#)
+        .replace(
+            r#""pkg2/test.py""#,
+            r#""pkg2/test.py","pkg2/a.py","pkg2/b.py""#,
+        );
+    assert!(
+        error(client.rpc(4, "tools/call", &pinned_only))
+            .contains("No files match source_set.files")
+    );
+    fs::write(project.join("pkg2/invalid.py"), [0xff]).unwrap();
+    let invalid = wide.replace(r#""request_id":"wide""#, r#""request_id":"invalid""#);
+    assert!(error(client.rpc(5, "tools/call", &invalid)).contains("Expected UTF-8 source"));
     client.close();
     let policies: Vec<_> = fs::read_dir(base.join("policies"))
         .unwrap()
@@ -907,13 +938,20 @@ fn session_source_set_reserves_exact_paths_and_never_rescans_on_replay() {
         .map(|path| json::parse_control(&fs::read_to_string(path).unwrap()).unwrap())
         .find(|policy| policy.get("max_changed_files").is_some())
         .unwrap();
+    assert!(
+        wide_policy
+            .get("check_inputs")
+            .unwrap()
+            .get("pkg2/test.py")
+            .is_some()
+    );
     assert_eq!(
         wide_policy.get("write"),
         Some(&json::parse(r#"["pkg2/a.py","pkg2/b.py"]"#).unwrap())
     );
     assert_eq!(
         wide_policy.get("scoped_inputs"),
-        Some(&json::parse(r#"["check.py","pkg2/a.py","pkg2/b.py"]"#).unwrap())
+        Some(&json::parse(r#"["check.py","pkg2/a.py","pkg2/b.py","pkg2/test.py"]"#).unwrap())
     );
     assert_eq!(
         wide_policy.get("max_changed_files"),

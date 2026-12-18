@@ -74,6 +74,9 @@ pub(super) fn discover(project: &Path, set: &JsonValue, opts: &mut Opts) -> Resu
         .ok_or("Use a single source extension such as src/*.rs or *.py")?;
     let folder = project.join(dir);
     util::reject_symlink_components(&folder)?;
+    // Checks stay in the registration snapshot, but never participate in
+    // literal disambiguation or in the worker's choice of a writable file.
+    let pinned: std::collections::BTreeSet<_> = opts.all("check-input").into_iter().collect();
     let mut names = Vec::new();
     for (index, item) in std::fs::read_dir(folder)
         .map_err(|e| e.to_string())?
@@ -89,6 +92,7 @@ pub(super) fn discover(project: &Path, set: &JsonValue, opts: &mut Opts) -> Resu
             .map_err(|_| "Non-UTF-8 source name")?;
         if leaf.starts_with('.')
             || Path::new(&leaf).extension().and_then(|v| v.to_str()) != Some(suffix)
+            || item.file_type().map_err(|e| e.to_string())?.is_dir()
         {
             continue;
         }
@@ -98,11 +102,14 @@ pub(super) fn discover(project: &Path, set: &JsonValue, opts: &mut Opts) -> Resu
             format!("{dir}/{leaf}")
         };
         selection::validate_relative(&path)?;
+        if pinned.contains(&path) {
+            continue;
+        }
         super::validate_edit_path(&path)?;
         names.push(path);
     }
     if names.is_empty() {
-        return Err("No files match source_set.files".into());
+        return Err("No files match source_set.files after excluding check_inputs".into());
     }
     names.sort();
     if let Some(needle) = needle {
@@ -163,6 +170,30 @@ mod tests {
             ("other", util::s("x")),
         ]);
         assert!(discover(tmp.path(), &unknown, &mut opts).is_err());
+    }
+
+    #[test]
+    fn checks_and_directories_do_not_use_the_edit_budget() {
+        let tmp = util::TempDir::new().unwrap();
+        fs::create_dir(tmp.path().join("nested.py")).unwrap();
+        fs::write(tmp.path().join("test.py"), "assert True").unwrap();
+        let mut opts = Opts::default();
+        opts.values
+            .insert("check-input".into(), vec!["test.py".into()]);
+        let set = util::obj(vec![("files", util::s("*.py"))]);
+        assert!(
+            discover(tmp.path(), &set, &mut opts)
+                .unwrap_err()
+                .contains("No files match")
+        );
+        for i in 0..64 {
+            fs::write(tmp.path().join(format!("module{i}.py")), "a = 1").unwrap();
+        }
+        discover(tmp.path(), &set, &mut opts).unwrap();
+        assert_eq!(opts.all("check-input"), ["test.py"]);
+        assert_eq!(opts.all("write").len(), 64);
+        assert!(opts.all("write").iter().all(|n| n.starts_with("module")));
+        assert_eq!(opts.all("read"), opts.all("write"));
     }
 
     #[test]
