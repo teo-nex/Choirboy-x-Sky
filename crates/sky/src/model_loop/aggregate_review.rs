@@ -4,9 +4,11 @@
 
 //! A scalar aggregate can get lost when the worker inspects the individual rows
 //! after computing it. Flag a discrepancy once without deciding which is right.
-use super::{JsonValue, Session, json};
+use super::{JsonValue, Session, briefing, json};
 
 const REVIEW: &str = "The single number in the saved JSON differs from a one-cell SQL aggregate on the input. A later list of individual rows is not a new total. Reread the file, check the filters and signs, and repeat the aggregate on the source. If the task requires a transformation, check that separately. Correct only if needed and run code_verify with complete:true again.";
+
+const LIST_REVIEW: &str = "The saved JSON lists the computed keys, but its number differs from the repeated sum of their individual amounts. Reread the file and recheck the requested quantity, filters and signs on the source. Correct only if needed and run code_verify with complete:true again.";
 
 fn single_number(text: &str) -> Option<(&'static str, i64)> {
     if text.len() > 4096 || !text.trim_start().starts_with('{') {
@@ -134,19 +136,97 @@ fn disagrees<'a>(
     false
 }
 
+// Compare a list and a number only when the latest result independently
+// corroborates a repeated total. An arbitrary second column can be a rank,
+// time or revision, so a plain pair of columns is insufficient evidence.
+fn listed_sum(
+    answer: &str,
+    args: &JsonValue,
+    result: &JsonValue,
+    inputs: &[String],
+    target: &str,
+) -> Option<(i64, i64)> {
+    let path = args.get("path")?.as_str()?;
+    let first = args
+        .get("expr")?
+        .as_str()?
+        .split_ascii_whitespace()
+        .next()?;
+    if answer.len() > 4096
+        || path == target
+        || !inputs.iter().any(|p| p == path)
+        || !(first.eq_ignore_ascii_case("select") || first.eq_ignore_ascii_case("with"))
+        || !result.get("ok")?.as_bool()?
+        || result.get("path")?.as_str()? != path
+        || result.get("sha256")?.as_str()?.is_empty()
+    {
+        return None;
+    }
+    let JsonValue::Object(fields) = json::parse(answer).ok()? else {
+        return None;
+    };
+    let [(a, left), (b, right)] = fields.as_slice() else {
+        return None;
+    };
+    if a == b {
+        return None;
+    }
+    let (keys, submitted) = match (left, right) {
+        (JsonValue::Array(keys), n) | (n, JsonValue::Array(keys)) => (keys, n.as_i64()?),
+        _ => return None,
+    };
+    let rows = result.get("value")?.as_array()?;
+    if rows.len() < 2 || rows.len() != keys.len() {
+        return None;
+    }
+    let mut pending = std::collections::BTreeSet::new();
+    for key in keys {
+        let id = key.as_str()?;
+        if id.is_empty() || !pending.insert(id) {
+            return None;
+        }
+    }
+    let mut sum = 0i64;
+    let mut total = None;
+    for row in rows {
+        let [key, amount, repeated] = row.as_array()?.as_slice() else {
+            return None;
+        };
+        let value = repeated.as_i64()?;
+        if !pending.remove(key.as_str()?) || total.is_some_and(|t| t != value) {
+            return None;
+        }
+        total = Some(value);
+        let amount = amount
+            .as_i64()
+            .or_else(|| amount.as_str()?.parse::<i64>().ok())?;
+        sum = sum.checked_add(amount)?;
+    }
+    (total == Some(sum)).then_some((submitted, sum))
+}
+
 impl Session<'_> {
     pub(super) fn aggregate_reminder(&self, draft: &crate::sealed::Draft) -> Option<&'static str> {
         let [target] = draft.write_scope.as_slice() else {
             return None;
         };
         let answer = self.last_full_write(target)?;
-        let calls = self
+        let mut calls = self
             .turns
             .iter()
             .rev()
             .flat_map(|t| t.tool_calls.iter().zip(&t.tool_results).rev())
             .filter(|(call, _)| call.name == "code_compute")
-            .map(|(call, result)| (&call.arguments, result));
+            .map(|(call, result)| (&call.arguments, result))
+            .peekable();
+        if let Some((args, result)) = calls.peek()
+            && briefing::table_task(draft) == Some(briefing::TableTask::Revisions)
+            && briefing::asks_for_sum(draft)
+            && let Some((submitted, sum)) = listed_sum(answer, args, result, &draft.inputs, target)
+            && submitted != sum
+        {
+            return Some(LIST_REVIEW);
+        }
         disagrees(answer, calls, &draft.inputs, target).then_some(REVIEW)
     }
 }
@@ -168,6 +248,63 @@ mod tests {
             ("sha256".into(), JsonValue::String(hash.into())),
             ("value".into(), json::parse(value).unwrap()),
         ])
+    }
+
+    #[test]
+    fn verify_listed_keys_and_repeated_sum_even_if_reordered() {
+        let args =
+            request("WITH kept AS (SELECT * FROM data) SELECT id, n, SUM(n) OVER () FROM kept");
+        let rows = receipt(r#"[["b","0",-9],["c",-11,-9],["a","2",-9]]"#, "a");
+        let check = |text| listed_sum(text, &args, &rows, &["lines.csv".into()], "out.json");
+        assert_eq!(
+            check(r#"{"units":2,"orders":["a","b","c"]}"#),
+            Some((2, -9))
+        );
+        assert_eq!(
+            check(r#"{"orders":["b","c","a"],"units":-9}"#),
+            Some((-9, -9))
+        );
+        for bad in [
+            r#"{"orders":["a","a","c"],"units":2}"#,
+            r#"{"orders":["a","b","z"],"units":2}"#,
+            r#"{"orders":["a","b","c"],"units":2,"rank":0}"#,
+            r#"{"orders":["a","b"],"units":2}"#,
+            r#"{"orders":["a","b","c"],"units":"2"}"#,
+        ] {
+            assert_eq!(check(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn skip_ambiguous_details_totals_and_other_sources() {
+        let args = request("SELECT id, n, SUM(n) OVER () FROM data");
+        let text = r#"{"ids":["a","b"],"units":1}"#;
+        let inputs = ["lines.csv".to_owned()];
+        for bad in [
+            r#"[["a",7],["b",4]]"#,
+            r#"[["a",7,11],["b",4,10]]"#,
+            r#"[["a",7,10],["b",4,10]]"#,
+            r#"[["a",7,11],["a",4,11]]"#,
+            r#"[["a",9223372036854775807,0],["b",1,0]]"#,
+            r#"[["a",null,4],["b",4,4]]"#,
+        ] {
+            assert_eq!(
+                listed_sum(text, &args, &receipt(bad, "a"), &inputs, "out.json"),
+                None,
+                "{bad}"
+            );
+        }
+        let rows = receipt(r#"[["a",7,11],["b",4,11]]"#, "a");
+        assert_eq!(listed_sum(text, &args, &rows, &[], "out.json"), None);
+        assert_eq!(listed_sum(text, &args, &rows, &inputs, "lines.csv"), None);
+        assert_eq!(
+            listed_sum(text, &args, &receipt("[]", ""), &inputs, "out.json"),
+            None
+        );
+        assert_eq!(
+            listed_sum(text, &request("data"), &rows, &inputs, "out.json"),
+            None
+        );
     }
 
     #[test]

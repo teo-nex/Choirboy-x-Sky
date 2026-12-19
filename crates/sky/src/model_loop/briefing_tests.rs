@@ -460,12 +460,18 @@ fn revised_record_guidance_only_for_a_versioned_table_report() {
     assert!(hinted(&d));
     assert!(prompt(&d).contains("Lower-priority fields only break ties"));
     assert!(prompt(&d).contains("An empty result can be correct"));
+    assert!(prompt(&d).contains("third column repeats the sum"));
     for bound in ["time <= T", "time < T", "time >= T", "time > T"] {
         assert!(prompt(&d).contains(bound), "missing time predicate {bound}");
     }
     assert!(!prompt(&d).contains("foldmap("));
     d.requirements[0].text = "Выбери последнюю версию каждой записи и посчитай итог.".into();
     assert!(hinted(&d));
+    assert!(!prompt(&d).contains("third column repeats the sum"));
+    d.requirements[0].text = "Для каждой записи возьми последнюю версию и найди сумму.".into();
+    assert!(prompt(&d).contains("third column repeats the sum"));
+    d.requirements[0].text = "Summarize the latest revision of each record.".into();
+    assert!(!prompt(&d).contains("third column repeats the sum"));
     d.requirements[0].text = "Report the latest release version in package metadata.".into();
     assert!(!hinted(&d));
     assert!(!prompt(&d).contains("time <= T"));

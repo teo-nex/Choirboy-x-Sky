@@ -85,9 +85,22 @@ const REVISION_GUIDANCE: &str = concat!(
     "Use SQLite ROW_NUMBER() OVER (PARTITION BY key ORDER BY priority DESC, time DESC) ",
     "on data, adapting the columns, directions and precedence to the task. ",
     "Lower-priority fields only break ties. If a winning row invalidates a key, drop the key without promoting a runner-up. An empty result can be correct. ",
-    "Return small rows of final keys and amounts with SUM(amount) OVER () if needed. ",
-    "Use those rows to check the output. Avoid JSON aggregation functions."
+    "Use the final rows to check the output. Avoid JSON aggregation functions."
 );
+
+pub(super) fn asks_for_sum(draft: &crate::sealed::Draft) -> bool {
+    draft.requirements.iter().any(|r| {
+        r.text
+            .to_lowercase()
+            .split(|c: char| !c.is_alphabetic())
+            .any(|w| {
+                matches!(
+                    w,
+                    "sum" | "total" | "сумма" | "сумму" | "суммы" | "суммируй"
+                )
+            })
+    })
+}
 
 pub(super) fn source_table(draft: &crate::sealed::Draft, path: &str) -> bool {
     [".csv", ".tsv", ".json"]
@@ -346,6 +359,14 @@ pub(super) fn compile_briefing_messages(
         }
     } else if table_task == Some(TableTask::Revisions) {
         system_instructions.push_str(REVISION_GUIDANCE);
+        if asks_for_sum(draft) {
+            system_instructions.push_str(concat!(
+                "\nFor keys and a sum, apply all filters first, then SELECT key, amount, ",
+                "SUM(amount) OVER () from the surviving rows. Adapt the column names. ",
+                "The third column repeats the sum. Copy it once, never the last individual amount. ",
+                "Preserve signs and zeroes."
+            ));
+        }
         if let Some(t) = snapshot_time(draft) {
             system_instructions.push_str(&format!(
                 "\nFor a historical snapshot through {t}, filter the time column with time <= {t} BEFORE ranking. Later events are still in the future. Identifier prefixes apply only to keys. Preserve any explicit start of a time window."
