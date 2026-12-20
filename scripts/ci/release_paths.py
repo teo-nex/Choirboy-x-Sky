@@ -53,7 +53,7 @@ def release_environment(cargo, source, job, env, prefixes):
 
 
 def harness_scripts(source):
-    names = ("omp-sky-cache.mjs", "sky-responses-ws.mjs", "sky-cache-instructions.mjs", "prepare-review-input.py", "sky_delivery.py")
+    names = ("omp-sky-cache.mjs", "sky-responses-ws.mjs", "sky-cache-instructions.mjs", "prepare-review-input.py", "sky_delivery.py", "sky_costs.py")
     return [source / "scripts" / name for name in names]
 
 
