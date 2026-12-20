@@ -69,7 +69,7 @@ jobs:
           mkdir "$smoke"
           # Git Bash tar cannot reliably resolve the Windows drive in RUNNER_TEMP.
           python -B -m tarfile -e "$archive" "$smoke"
-          python -B crates/sky/tests/telemetry_cli.py "$smoke/$BINARY"
+          python -B ../crates/sky/tests/telemetry_cli.py "$smoke/$BINARY"
           "$smoke/$BINARY" install --prefix "$smoke/installed" --sha256 "$(cut -d ' ' -f 1 SHA256SUMS)"
           "$smoke/installed/bin/$BINARY" verify --base "$smoke/installed"
           "$smoke/installed/bin/$BINARY" --version | python -c 'import json, os, sys; assert json.load(sys.stdin)["source_commit"] == os.environ["GITHUB_SHA"]'
