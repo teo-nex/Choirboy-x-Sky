@@ -111,6 +111,9 @@ fn answer_turn(mut stream: TcpStream, turn: usize) {
 }
 
 fn two_create_turn(mut stream: TcpStream, turn: usize) {
+    // macOS can inherit the listener's nonblocking mode. Wait for the HTTP
+    // headers with the timeout below even when accept wins the race.
+    stream.set_nonblocking(false).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
