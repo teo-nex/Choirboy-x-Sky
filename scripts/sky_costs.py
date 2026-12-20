@@ -144,18 +144,62 @@ def compare(data, rates=None):
     return result
 
 
+def markdown(result):
+    """Make a copyable table without treating report labels as Markdown."""
+    def label(value):
+        return "".join(c if c.isalnum() or c in " .-/_" else f"&#{ord(c)};"
+                       for c in " ".join(str(value).split()))
+
+    def number(value, suffix=""):
+        if value is None:
+            return "—"
+        return (format(value.normalize(), "f") if isinstance(value, Decimal) else str(value)) + suffix
+
+    lines = []
+    for suite, group in result.items():
+        lines += [f"### {label(suite)}", "",
+                  "| Run | Passed | Seconds | Estimated API USD | USD per pass |",
+                  "| --- | ---: | ---: | ---: | ---: |"]
+        sides = (("Solo", group["solo"]), ("Sky", group["sky"]))
+        for name, arm in sides:
+            unit = arm["usd_per_pass"]
+            lines.append(f"| {name} | {arm['accepted']}/{arm['attempts']} | {arm['seconds']} | "
+                         f"{number(arm['estimated_usd'])} | {format(unit, '.9g') if unit is not None else '—'} |")
+        lines += ["", f"**Savings** {number(group['saved_usd'])} USD ({number(group['savings_pct'], '%')})", "",
+                  "| Run | Role | Model | Cached / input | Cache hit | Output | USD per 1M (input / cached / output) | Estimated API USD |",
+                  "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |"]
+        for name, arm in sides:
+            for entry in arm["by_model"]:
+                rates = entry["usd_per_million"] or {}
+                prices = " / ".join(number(decimal(rates[k])) if rates.get(k) is not None else "—" for k in PRICES)
+                lines.append(f"| {name} | {entry['role']} | {label(entry['model'])} | "
+                             f"{number(entry['cached_input_tokens'])} / {number(entry['input_tokens'])} | "
+                             f"{number(entry['cache_hit_pct'], '%')} | {number(entry['output_tokens'])} | "
+                             f"{prices} | {number(entry['estimated_usd'])} |")
+        lines.append("")
+        for name, arm in sides:
+            lines.extend(f"- {name} · {label(problem)}" for problem in arm["missing"])
+        if group["solo"]["accepted"] != group["sky"]["accepted"]:
+            lines.append("**Pass counts differ.** Check the failed cases before comparing quality.")
+        lines.append("")
+    return "\n".join(lines).rstrip()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("report", type=Path, help="BENCHMARK.json or a document with paired measurements")
     parser.add_argument("--rates", type=Path, help="JSON model to input, cached and output USD per million")
+    parser.add_argument("--markdown", action="store_true", help="Print comparison tables instead of JSON")
     args = parser.parse_args()
     try:
         def read(path):
             return json.loads(path.read_text(encoding="utf-8-sig"), parse_float=Decimal)
         result = compare(read(args.report), read(args.rates) if args.rates else None)
+        output = markdown(result) if args.markdown else json.dumps(
+            result, indent=2, ensure_ascii=False, default=lambda d: format(d, "f"))
     except (OSError, InvalidOperation, ValueError, KeyError, TypeError, AttributeError) as error:
         parser.error(str(error))
-    print(json.dumps(result, indent=2, ensure_ascii=False, default=lambda d: format(d, "f")))
+    print(output)
     if any(s[side]["missing"] for s in result.values() for side in ("solo", "sky")):
         return 2
     return 0

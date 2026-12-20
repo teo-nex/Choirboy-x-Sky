@@ -106,7 +106,8 @@ with tempfile.TemporaryDirectory() as tmp:
     assert len(guide.splitlines()) <= 10
     for term in ("Sky#readme", "releases/latest", "docs/RESULTS.md", "Luna 6", "PR review",
                  "pinned diff", "SUCCEEDED", "user benchmarks", "API USD", "parent + all workers",
-                 "failures and retries", "uncached, cached and output", "sky_costs.py", "Flag missing data"):
+                 "failures and retries", "uncached, cached and output", "sky_costs.py --markdown",
+                 "docs/BENCHMARKS.md", "savings in USD and %", "sky_result", "Flag missing data"):
         assert term in guide, term
     assert Path(installed_receipt["info_skill"]).samefile(bundled)
     assert not (profile / "skills").exists()

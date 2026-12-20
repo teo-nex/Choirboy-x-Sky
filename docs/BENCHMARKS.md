@@ -4,6 +4,8 @@
 
 Start from **the user's runs and the rates for the actual routes**. Ask for the missing counters or rate card if needed. Published Sky percentages describe a different run. The calculator uses Python 3 and the standard library, makes no model calls and reads only local JSON files.
 
+> Compare my saved runs using my rates. Show a table of passes, time, cache hits, estimated API costs for each model, total USD and savings in USD and percent. Include retries and flag any missing data.
+
 ## An existing BENCHMARK.json
 
 A native `sky-rs benchmark` report contains `codex.usage` for solo, `codex_sky.usage` for the second parent and `codex_sky.worker_usage` for the worker. Use those three records once. The combined counters overlap. The native report records the requested and configured model names. Check the actual routes before matching rates. Running the benchmark itself consumes model quota.
@@ -18,10 +20,10 @@ Save a `rates.json` keyed by those exact names. For example, these **study rates
 ```
 
 ```sh
-python3 -B scripts/sky_costs.py BENCHMARK.json --rates rates.json
+python3 -B scripts/sky_costs.py BENCHMARK.json --rates rates.json --markdown
 ```
 
-In the 5.0.8 source build, the packaged helper sits next to the extracted `sky-rs` executable. Substitute `sky-package/sky_costs.py` for the repository path. The installation prefix holds the binary and reference skill. Keep the extracted helper for offline pricing.
+In the 5.0.8 source build, the packaged helper sits next to the extracted `sky-rs` executable. Substitute `sky-package/sky_costs.py` for the repository path. The installation prefix holds the binary and reference skill. Keep the extracted helper for offline pricing. Omit `--markdown` for JSON.
 
 ## Your own coding or PR tasks
 
@@ -56,10 +58,10 @@ For multiple pairs, use the format below. Each usage row may represent a single 
 ```
 
 ```sh
-python3 -B scripts/sky_costs.py pairs.json --rates rates.json
+python3 -B scripts/sky_costs.py pairs.json --rates rates.json --markdown
 ```
 
-With the sample rates the example costs $0.000896 solo and $0.0002875 with Sky. A paired file can carry its own `rates_per_million` object, like the [RC4 dataset](../research/sky-5.0.8-rc4.json). An explicit `--rates` replaces that object.
+With the sample rates the example costs $0.000896 solo and $0.0002875 with Sky. The Sky parent accounts for $0.000272 and the worker for $0.0000155. The estimated saving is **$0.0006085 (67.9129%)**. A paired file can carry its own `rates_per_million` object, like the [RC4 dataset](../research/sky-5.0.8-rc4.json). An explicit `--rates` replaces that object.
 
 ## What to report
 
@@ -80,6 +82,14 @@ Show the user **both quality and cost** in the same comparison. Include the buil
 Missing prices, partial usage, an estimated receipt or unknown cache coverage produce `null` for affected costs and savings, a `missing` list and exit code 2. A measured zero is valid. A zero baseline or zero accepted results leaves the corresponding ratio undefined. Keep private prompts, credentials, paths and raw logs out of public reports.
 
 ## Как сравнить свои прогоны
+
+> $sky-info, посчитай стоимость API на моих прогонах по моим тарифам. Покажи в таблице зачёты, время, стоимость и экономию в долларах и процентах. Для каждой модели укажи цену и попадания в кеш. Учти повторы и укажи, каких данных не хватает.
+
+Если рядом лежат распакованный архив, отчёт и тарифы, получить готовые таблицы можно без новых запросов к моделям.
+
+```sh
+python3 -B sky-package/sky_costs.py BENCHMARK.json --rates rates.json --markdown
+```
 
 1. Сравните чистый Codex и тот же Codex со Sky на одинаковых заданиях. Сохраните проверки, число принятых решений и время. Включите все оплачиваемые попытки, ошибки и повторы, в том числе работу агента после ответа воркера.
 2. Возьмите `BENCHMARK.json` или подготовьте `pairs.json` по примеру выше. В обычной квитанции Sky есть расход воркера. Для короткого ответа запросите `sky_result` с прежним ID. Счётчики основного агента возьмите отдельно у клиента. Дубликаты из шлюза и итоговые строки второй раз не складывайте.

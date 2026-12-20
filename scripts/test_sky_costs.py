@@ -8,7 +8,7 @@ import sys
 import tempfile
 import unittest
 
-from sky_costs import FIELDS, compare, native_pair
+from sky_costs import FIELDS, compare, markdown, native_pair
 
 ROOT = Path(__file__).resolve().parents[1]
 RATES = {"main": dict(input="8", cached="0.4", output="40"),
@@ -102,6 +102,35 @@ class Prices(unittest.TestCase):
             self.assertIsNone(json.loads(no_prices.stdout)[receipt()["task"]]["savings_pct"])
             priced = json.loads(subprocess.check_output([*cmd, "--rates", rates]))
             self.assertEqual(D(priced[receipt()["task"]]["saved_usd"]), D(".0006085"))
+            output = subprocess.check_output([*cmd, "--rates", rates, "--markdown"], encoding="utf-8")
+            self.assertIn("**Savings** 0.0006085 USD (67.9129%)", output)
+            self.assertIn("| Sky | worker | mini | 50 / 100 | 50% | 20 | 0.1 / 0.01 / 0.5 | 0.0000155 |", output)
+            missing = subprocess.run([*cmd, "--markdown"], capture_output=True, encoding="utf-8")
+            self.assertEqual(missing.returncode, 2)
+            self.assertIn("missing model rates", missing.stdout)
+            self.assertIn("**Savings** — USD (—)", missing.stdout)
+
+    def test_table_preserves_cost_increases_and_warns_on_mismatched_results(self):
+        data = receipt()
+        data["codex_sky"]["accepted"] = False
+        data["codex_sky"]["usage"]["output_tokens"] = 20
+        output = markdown(compare(data, RATES))
+        self.assertIn("| Sky | 0/1 | 20 | 0.0010075 | — |", output)
+        self.assertIn("**Savings** -0.0001115 USD (-12.4442%)", output)
+        self.assertIn("Pass counts differ", output)
+
+    def test_table_labels_cannot_add_links_rows_or_tags(self):
+        data = receipt()
+        name = "mini|new\n![image](https://example.org/a)"
+        data["worker_model_configured"] = name
+        pair = native_pair(data)
+        pair["suite"] = "<img src=x>"
+        output = markdown(compare({"pairs": [pair]}, {**RATES, name: RATES["mini"]}))
+        self.assertNotIn("<img", output)
+        self.assertNotIn("![image]", output)
+        line, = [s for s in output.splitlines() if "| worker |" in s]
+        self.assertEqual(line.count("|"), 9)
+        self.assertIn("0.0000155", line)
 
     def test_rc4_totals_and_cache_sensitivity(self):
         data = json.loads((ROOT / "research/sky-5.0.8-rc4.json").read_text())
