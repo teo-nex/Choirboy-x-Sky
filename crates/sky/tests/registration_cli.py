@@ -25,6 +25,93 @@ def cli(binary, profile, *args, ok=True):
     return result.stderr
 
 
+def submit(binary, profile, prompt="Как Sky проверяет PR?", raw=None):
+    env = {k: os.environ[k] for k in ("PATH", "SystemRoot", "WINDIR") if k in os.environ}
+    env.update(CODEX_HOME=str(profile), HOME=str(profile.parent), USERPROFILE=str(profile.parent))
+    if raw is None:
+        raw = json.dumps({"hook_event_name": "UserPromptSubmit", "prompt": prompt}).encode()
+    result = subprocess.run([binary, "sky-info-hook"], env=env, input=raw,
+                            capture_output=True, check=True, timeout=5)
+    assert not result.stderr
+    return result.stdout
+
+
+def hook_profiles(root, outer, register):
+    # Each tuple records the exact operator bytes expected after removal.
+    restore = []
+    for label, seed, status in (
+        ("existing", b' \r\n{ "hooks": {"Stop":[], "UserPromptSubmit": ['
+                     b'{"hooks":[{"type":"command","command":"echo hand-picked"}]} ] } }\r\n', "registered"),
+        ("foreign-hook", b'{"hooks":{"UserPromptSubmit":[{"hooks":['
+                         b'{"type":"command","command":"other sky-info-hook"}]}]}}', "preserved"),
+        ("invalid", b'{"hooks":{"UserPromptSubmit":true}}', "unavailable"),
+        ("broken", b'{"hooks":', "unavailable"),
+    ):
+        home = root / label
+        home.mkdir()
+        path = home / "hooks.json"
+        path.write_bytes(seed)
+        assert cli(outer, home, *register)["info_hook"]["status"] == status
+        if status == "registered":
+            groups = json.loads(path.read_bytes())["hooks"]["UserPromptSubmit"]
+            assert len(groups) == 2 and groups[0]["hooks"][0]["command"] == "echo hand-picked"
+        else:
+            assert path.read_bytes() == seed
+        restore.append((path, seed))
+    home = root / "inline hooks"
+    home.mkdir()
+    config = home / "config.toml"
+    seed = (b'# operator\r\n[[hooks.UserPromptSubmit]]\r\n[[hooks.UserPromptSubmit.hooks]]\r\n'
+            b'type = "command"\r\ncommand = "echo mine"\r\n')
+    config.write_bytes(seed)
+    for _ in range(2):
+        state = cli(outer, home, *register)["info_hook"]
+        assert state["status"] == "registered" and state["file"] == "config.toml"
+    assert not (home / "hooks.json").exists()
+    assert len(tomllib.loads(config.read_text())["hooks"]["UserPromptSubmit"]) == 2
+    restore.append((config, seed))
+    home = root / "edited hook"
+    cli(outer, home, *register)
+    path = home / "hooks.json"
+    original = path.read_bytes()
+    edited = original.replace(b"sky-info-hook", b"operator-hook")
+    assert edited != original
+    path.write_bytes(edited)
+    assert cli(outer, home, *register)["info_hook"]["status"] == "preserved"
+    restore.append((path, edited))
+    home = root / "removed hook"
+    cli(outer, home, *register)
+    (home / "hooks.json").unlink()
+    assert cli(outer, home, *register)["info_hook"]["status"] == "preserved"
+    assert not (home / "hooks.json").exists()
+    home = root / "state only"
+    home.mkdir()
+    config = home / "config.toml"
+    seed = b'[features]\nhooks = false\n[hooks.state."existing"]\nenabled = false\ntrusted_hash = "keep"\n'
+    config.write_bytes(seed)
+    assert cli(outer, home, *register)["info_hook"]["file"] == "hooks.json"
+    assert tomllib.loads(config.read_text())["hooks"] == tomllib.loads(seed.decode())["hooks"]
+    assert tomllib.loads(config.read_text())["features"]["hooks"] is False
+    restore.append((config, seed))
+    # An operator may add a new group while the Sky hook is installed.
+    path = home / "hooks.json"
+    data = json.loads(path.read_bytes())
+    later = {"hooks": [{"type": "command", "command": "echo later"}]}
+    data["hooks"]["UserPromptSubmit"].append(later)
+    path.write_text(json.dumps(data))
+    expected = {"hooks": {"UserPromptSubmit": [later]}}
+    restore.append((path, json.dumps(expected).encode()))
+    if os.name == "posix":
+        home = root / "linked hook"
+        home.mkdir()
+        outside = root / "external-hooks.json"
+        outside.write_bytes(b"{}")
+        (home / "hooks.json").symlink_to(outside)
+        assert cli(outer, home, *register)["info_hook"]["status"] == "unavailable"
+        restore.append((outside, b"{}"))
+    return restore
+
+
 def start_registered(entry, profile, terminal_tools):
     # No model call. tools/list proves the recorded command and arguments work
     # after removing the temporary distribution binary.
@@ -117,6 +204,7 @@ with tempfile.TemporaryDirectory() as tmp:
     cli(outer, profile, "verify", "--base", base)
     cli(outer, profile, "setup", "--base", base, "--engine", "host", "--model", "fixture")
     cli(outer, profile, "agent-config", "--base", base)
+    assert not (profile / "hooks.json").exists()
     native_catalog_survives_model_change(outer, base, profile)
     register = ("agent-config", "--base", base, "--codex")
 
@@ -147,6 +235,28 @@ with tempfile.TemporaryDirectory() as tmp:
     assert doc["mcp_servers"]["other"] == {"command": "other"}
     session = doc["mcp_servers"]["sky"]
     installed = base / "bin" / ("sky-rs.exe" if os.name == "nt" else "sky-rs")
+    hook = profile / "hooks.json"
+    hooks = hook.read_bytes()
+    assert result["info_hook"]["status"] == "registered" and result["info_hook"]["trust"] == "unchanged"
+    assert "hooks" not in doc
+    body = guide.split("\n---\n", 1)[1].strip()
+    assert json.loads(submit(installed, profile, "Sky user-prompt-marker")) == {
+        "hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": "Sky (sky-info skill)\n" + body}}
+    for raw in (b"", b"{", b'{"hook_event_name":"Stop","prompt":"Sky"}',
+                b'{"hook_event_name":"UserPromptSubmit","prompt":42}',
+                b'{"hook_event_name":"UserPromptSubmit","prompt":"Sky"}' + b" " * 1048576):
+        assert not submit(installed, profile, raw=raw)
+    for prompt in ("Review this PR", "$sky-info Sky", "Skype", "запускай тесты", "blue sky"):
+        assert not submit(installed, profile, prompt)
+    off = b'\n[[skills.config]]\nname = "sky-info"\nenabled = false\n'
+    by_path = f'\n[[skills.config]]\npath = {json.dumps(str(skill))}\nenabled = '.encode()
+    for suffix in (off, by_path + b'false\n'):
+        target.write_bytes(before + suffix)
+        assert not submit(installed, profile)
+    target.write_bytes(before + off + by_path + b'true\n')
+    assert submit(installed, profile)
+    target.write_bytes(before)
+    recover_hooks = hook_profiles(root, outer, register)
     assert result["mcp"] == session and os.path.samefile(session["command"], installed)
     assert os.path.samefile(session["args"][-1], base)
     header = "[mcp_servers.sky]\n"
@@ -156,6 +266,7 @@ with tempfile.TemporaryDirectory() as tmp:
     assert tomllib.loads(reordered.decode()) == doc
     cli(outer, profile, *register)
     assert target.read_bytes() == reordered
+    assert hook.read_bytes() == hooks
     assert skill.stat().st_mtime_ns == original_skill_time
     assert not (root / ".codex" / SKILL).exists()
     assert not (root / ".agents" / SKILL).exists()
@@ -163,6 +274,7 @@ with tempfile.TemporaryDirectory() as tmp:
     customized = root / "custom profile"
     cli(outer, customized, *register)
     (customized / SKILL).write_bytes(b"edited after registration")
+    assert not submit(installed, customized)
     assert cli(outer, customized, *register)["info_skill"]["status"] == "preserved"
     for label, content in [("same", SOURCE.read_bytes()), ("foreign", b"existing operator skill")]:
         preexisting = root / label
@@ -170,6 +282,7 @@ with tempfile.TemporaryDirectory() as tmp:
         (preexisting / SKILL).write_bytes(content)
         state = cli(outer, preexisting, *register)["info_skill"]
         assert state["status"] == "preserved"
+        assert not (preexisting / "hooks.json").exists()
         assert (preexisting / SKILL).read_bytes() == content
     sibling = root / "other skills" / "skills" / "mine" / "SKILL.md"
     sibling.parent.mkdir(parents=True)
@@ -287,6 +400,10 @@ with tempfile.TemporaryDirectory() as tmp:
     assert tomllib.loads(edited_config.read_text())["features"]["code_mode"]["default_exec_yield_time_ms"] == 25000
     assert not base.exists() and inline.read_text() == replacement
     assert not skill.exists()
+    assert not hook.exists()
+    for path, content in recover_hooks:
+        assert path.read_bytes() == content, path
+    print("Sky prompt hook: scoped context, settings, ownership and uninstall passed", flush=True)
     assert (second / SKILL).read_bytes() == SOURCE.read_bytes()
     assert (customized / SKILL).read_bytes() == b"edited after registration"
     assert (root / "same" / SKILL).read_bytes() == SOURCE.read_bytes()

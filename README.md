@@ -68,7 +68,9 @@ test -f "$ARCHIVE" &&
   "$SKY" agent-config --codex
 ```
 
-Check that `doctor` reports `"ok": true`. Start a fresh Codex session and look for `sky_delegate`. In the **5.0.8 source build**, [Codex registration](docs/sky-rs-port.md#configure-a-check-engine-and-model) also adds the short `$sky-info` skill. Try “What is Sky and how can I review a PR with it?” or “Compare the API costs of my runs, including cache hits.”
+Check that `doctor` reports `"ok": true`. Start a fresh Codex session and look for `sky_delegate`.
+
+In the **5.0.8 source build**, [Codex registration](docs/sky-rs-port.md#configure-a-check-engine-and-model) adds `$sky-info` and a local hook. **Open `/hooks`, review `sky-info-hook` and trust it once.** Mention Sky to load the five-line guide automatically. Try “How can Sky review this PR?” or “Compare my solo and Sky API costs, including cache hits.” You can also call `$sky-info` directly.
 
 For another MCP client, `agent-config` prints settings. Use Docker or Podman on Linux x64 and Docker Desktop for external checks on Windows x64. With [SSH](docs/sky-rs-port.md#try-the-ssh-workflow), leave the project and dependencies on a Linux server. Selected files can reach the model provider. Share only approved data.
 

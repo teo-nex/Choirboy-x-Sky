@@ -9,6 +9,51 @@ pub(super) const KEY: &str = "info_skill_sha256";
 const BODY: &[u8] = include_bytes!("../../../skills/sky-info/SKILL.md");
 const MAX_BYTES: usize = 16 * 1024;
 
+/// Never elevate edited profile text into hook context.
+pub(super) fn instructions(config: &Path) -> Option<String> {
+    let path = config.parent()?.join(FILE);
+    let (installed, _) = util::read_operator_file(&path, MAX_BYTES).ok()??;
+    if installed != BODY {
+        return None;
+    }
+    // Honor the last matching local skill setting, including inline arrays.
+    // Consult the profile only for relevant prompts, never the project.
+    let (settings, _) =
+        util::read_operator_file(config, sky::json::MAX_CONTROL_JSON_BYTES).ok()??;
+    let doc = super::registration::parse(std::str::from_utf8(&settings).ok()?).ok()?;
+    // A reverted or replaced MCP registration must also silence the old hook.
+    let sky = super::registration::sky_entry(&doc).ok()??;
+    if sky.get("enabled").and_then(toml_edit::Item::as_bool) == Some(false)
+        || Path::new(sky.get("command")?.as_str()?)
+            != std::env::current_exe().ok()?.canonicalize().ok()?
+    {
+        return None;
+    }
+    if let Some(rules) = doc.get("skills").and_then(|item| item.get("config")) {
+        let mut enabled = true;
+        for rule in (0_usize..).map_while(|i| rules.get(i)) {
+            if rule.get("name").and_then(toml_edit::Item::as_str) == Some("sky-info")
+                || rule
+                    .get("path")
+                    .and_then(toml_edit::Item::as_str)
+                    .map(Path::new)
+                    == Some(&path)
+            {
+                enabled = rule.get("enabled").and_then(toml_edit::Item::as_bool)?;
+            }
+        }
+        if !enabled {
+            return None;
+        }
+    }
+    let mut lines = std::str::from_utf8(BODY).ok()?.lines();
+    if lines.next()? != "---" {
+        return None;
+    }
+    lines.find(|line| *line == "---")?;
+    Some(lines.collect::<Vec<_>>().join("\n"))
+}
+
 pub(super) fn bundle(stage: &Path) -> Result<String, String> {
     let path = stage.join(FILE);
     util::ensure_dir(path.parent().unwrap(), 0o700)?;

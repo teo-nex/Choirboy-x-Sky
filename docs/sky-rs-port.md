@@ -217,7 +217,7 @@ Register the installed binary once per client. Open a new session after merging 
 
 | Parent | Registration |
 | --- | --- |
-| Codex | `agent-config --codex` updates the profile and, in the 5.0.8 source build, installs `sky-info` |
+| Codex | `agent-config --codex` updates the profile and, in the 5.0.8 source build, installs `sky-info` and its prompt hook |
 | Pi, Oh My Pi, DSH, Hermes, OpenCode, Command Code | `agent-config --client pi --compact-replies` prints a fragment. Substitute `pi`, `omp`, `dsh`, `hermes`, `opencode` or `command-code` |
 
 In the 5.0.8 source build, `install` bundles [a short reference skill](../crates/sky/skills/sky-info/SKILL.md) at `skills/sky-info/SKILL.md` inside the prefix. Only `agent-config --codex` registers it under the current `CODEX_HOME` or `~/.codex`. Plain `agent-config` only prints settings. Other skill-aware clients can import the bundled file manually.
@@ -226,7 +226,11 @@ In the 5.0.8 source build, `install` bundles [a short reference skill](../crates
 - `preserved` means an existing skill directory was left alone. Compare it with the bundled file.
 - `unavailable` means MCP registration succeeded but the skill could not be written. Inspect the reported path and permissions.
 
-Uninstall removes only the owned, unchanged skill file. Edited files and unrelated skills stay in place. If a different installation has taken over the MCP entry, its profile is left alone.
+**Automatic activation.** When `info_hook.status` is `registered`, open [`/hooks`](https://learn.chatgpt.com/docs/hooks#review-and-trust-hooks), check the installed `sky-rs sky-info-hook` command and trust it. Try “Can Sky review this PR?” or “Show my API costs with and without Sky, including cache hits.” To turn automatic activation off, disable that hook in `/hooks`. You can still call `$sky-info` directly.
+
+Codex sends each prompt to this local `UserPromptSubmit` command. It adds the five bundled lines when you mention Sky, Скай or SkyBench. It stays silent on unrelated prompts and explicit `$sky-info` calls. The hook never stores the prompt, contacts a provider or dispatches work. The parent can follow the GitHub links when answering questions. Editing, removing or disabling the profile skill also silences the hook.
+
+Registration appends one group to `hooks.json` or uses `config.toml` when the profile already declares hooks there. See `info_hook.file`. Sky leaves existing trust and enablement settings alone. A `preserved` status indicates a pre-existing, edited or removed hook. A `skipped` status means Sky does not own the active skill. For `unavailable`, check the reported file error. Uninstall removes only the owned, unchanged hook and skill. A different installation's MCP entry and skill stay in place.
 
 Local session and fixed-policy servers automatically select compact receipts when the MCP handshake identifies Codex. Restart the client after upgrading. Existing registrations work unchanged. Anonymous clients retain full responses unless they explicitly opt in. Use `sky_result` with the original request ID to retrieve full usage. On fixed policies, `summary_only: false` requests a full direct receipt.
 

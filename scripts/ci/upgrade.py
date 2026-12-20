@@ -94,8 +94,16 @@ def check_upgrade(previous, candidate, root):
     config.write_bytes(initial + b"\n" + snippet.encode())
     merged = config.read_bytes()
     for _ in range(2):
-        cli(current, "agent-config", "--base", new, "--codex")
+        installed = cli(current, "agent-config", "--base", new, "--codex")
         require(config.read_bytes() == merged, "Registration is not idempotent")
+    require(installed["info_hook"]["status"] == "registered", "Missing Sky info hook")
+
+    def skill_context():
+        return subprocess.run([current, "sky-info-hook"], env=env, capture_output=True,
+                              input=b'{"hook_event_name":"UserPromptSubmit","prompt":"What is Sky?"}',
+                              check=True, timeout=5).stdout
+
+    require(b"sky_costs.py --markdown" in skill_context(), "Hook missing after upgrade")
     doc = tomllib.loads(merged.decode())
     entry = doc["mcp_servers"]["sky"]
     require(Path(entry["command"]).samefile(current), "Registration points at wrong executable")
@@ -109,8 +117,9 @@ def check_upgrade(previous, candidate, root):
     config.write_bytes(old_config)
     cli(first, "agent-config", "--base", old, "--codex")
     require(config.read_bytes() == old_config, "Rollback changed the previous registration")
+    require(not skill_context(), "Inactive Sky installation still injects skill on rollback")
     return {"from": cli(first, "--version")["version"],
-            "to": cli(current, "--version")["version"], "rollback": True}
+            "to": cli(current, "--version")["version"], "rollback": True, "hook_silent_after_rollback": True}
 
 
 if __name__ == "__main__":

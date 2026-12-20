@@ -1,5 +1,5 @@
 //! Safe, idempotent registration of a stdio MCP server in a Codex profile.
-use super::{Opts, config, info_skill, install, util};
+use super::{Opts, config, info_hook, info_skill, install, util};
 use sky::json::JsonValue;
 use toml_edit::{DocumentMut, Item, TableLike};
 const MAX_CONFIG_BYTES: usize = 1_048_576;
@@ -268,7 +268,7 @@ fn matches_entry(current: &Item, wanted: &dyn TableLike) -> bool {
 
 pub const RECORD_DIR: &str = "codex-registrations";
 
-fn profile_path() -> Result<PathBuf, String> {
+pub(super) fn profile_path() -> Result<PathBuf, String> {
     let home = std::env::var_os("CODEX_HOME")
         .map(PathBuf::from)
         .or_else(|| {
@@ -328,8 +328,10 @@ fn record_profile(
             wait_origin.map(util::s).unwrap_or(JsonValue::Null),
         ),
     ]);
-    if let Some(value) = old.as_ref().and_then(|(r, _)| r.get(info_skill::KEY)) {
-        util::set_field(&mut record, info_skill::KEY, value.clone());
+    for key in [info_skill::KEY, info_hook::KEY] {
+        if let Some(value) = old.as_ref().and_then(|(r, _)| r.get(key)) {
+            util::set_field(&mut record, key, value.clone());
+        }
     }
     let hash = old.map(|(_, hash)| hash);
     util::write_operator_file(
@@ -346,7 +348,7 @@ fn configure_profile(
     path: &Path,
     addition: &str,
     env_vars: &[String],
-) -> Result<JsonValue, String> {
+) -> Result<(JsonValue, JsonValue), String> {
     let home = path.parent().ok_or("Missing Codex home")?;
     util::ensure_dir(home, 0o700)?;
     // Store a normalized path so uninstall works with another CODEX_HOME.
@@ -410,11 +412,17 @@ fn configure_profile(
         let expected = old.as_ref().map(|(bytes, _)| sky::sha256::hex(bytes));
         util::write_operator_file(&path, &bytes, expected.as_deref(), MAX_CONFIG_BYTES, 0o600)?;
     }
-    Ok(info_skill::register(
+    let skill = info_skill::register(
         path.parent().ok_or("Missing Codex home")?,
         &receipt_file,
         MAX_CONFIG_BYTES,
-    ))
+    );
+    let hook = if util::get_str(&skill, "status") == Some("installed") {
+        info_hook::register(base, &path, &receipt_file)
+    } else {
+        util::obj(vec![("status", util::s("skipped"))])
+    };
+    Ok((skill, hook))
 }
 
 pub fn configure(base: &Path, opts: &Opts) -> Result<JsonValue, String> {
@@ -434,8 +442,9 @@ pub fn configure(base: &Path, opts: &Opts) -> Result<JsonValue, String> {
     ]);
     if opts.flag("codex") {
         let path = profile_path()?;
-        let skill = configure_profile(&base, &path, &addition, &entry.env_vars)?;
+        let (skill, hook) = configure_profile(&base, &path, &addition, &entry.env_vars)?;
         util::set_field(&mut result, "info_skill", skill);
+        util::set_field(&mut result, "info_hook", hook);
         util::set_field(
             &mut result,
             "configured_path",
@@ -543,6 +552,7 @@ pub fn detach(base: &Path) -> Result<(), String> {
                 .get("created")
                 .and_then(JsonValue::as_bool)
                 .ok_or("Invalid Codex receipt")?;
+            info_hook::detach(base, &path, &record)?;
             if detach_profile(
                 &path,
                 &addition,

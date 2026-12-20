@@ -168,7 +168,26 @@ with local_provider() as provider:
     assert json.loads(command([installed,'agent-config','--base',prefix,'--codex']).stdout)['mcp']==registration['mcp']
     assert (profile/'config.toml').read_bytes()==data
     assert tomllib.loads(data.decode())['mcp_servers']['sky']['args']==registration['mcp']['args']
-    report('agent-config',idempotent=True,existing_settings_preserved=True,info_skill_installed=True)
+    assert registration['info_hook']['status']=='registered'
+    assert registration['info_hook']['trust']=='unchanged' and 'hooks' not in tomllib.loads(data.decode())
+    group,=json.loads((profile/'hooks.json').read_bytes())['hooks']['UserPromptSubmit']
+    handler,=group['hooks']
+    assert handler['type']=='command' and handler['command'].endswith(' sky-info-hook')
+    for prompt, expected in [('Review this PR with Sky',True), ('Explain the sky line',False),
+                             ('Что такое Скай?',True), ('$sky-info',False)]:
+        event=json.dumps({'hook_event_name':'UserPromptSubmit','prompt':prompt}).encode()
+        run=subprocess.run(handler['command'],input=event,capture_output=True,env=env,
+                           shell=True,check=True,timeout=10)
+        assert not run.stderr and not requests
+        if expected:
+            response=json.loads(run.stdout)['hookSpecificOutput']
+            assert response['hookEventName']=='UserPromptSubmit'
+            body=(prefix/skill).read_text(encoding="utf-8").split('\n---\n',1)[1].strip()
+            assert response['additionalContext'].endswith(body)
+        else:
+            assert not run.stdout
+    report('agent-config',idempotent=True,existing_settings_preserved=True,info_skill_installed=True,
+           info_hook_checked=True,hook_model_calls=len(requests))
     if system=='Windows':
         bad=sky('run','--apply','--project',project,'--task','Create a.txt and modify existing.md','--create','a.txt','--write','existing.md','--check',check,code=2)
         assert 'verified candidates only' in bad['error'] and not (project/'a.txt').exists() and not requests
