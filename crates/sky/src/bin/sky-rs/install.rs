@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::util::{obj, s};
-use super::{Opts, VERSION, util};
+use super::{Opts, VERSION, info_skill, util};
 use sky::json::JsonValue;
 
 pub(super) fn executable() -> &'static str {
@@ -149,7 +149,9 @@ pub fn install(prefix: &Path, expected: Option<&str>) -> Result<JsonValue, Strin
         restrict_windows_directory(&stage)?;
         util::ensure_dir(&stage.join("bin"), 0o700)?;
         util::write_new(&stage.join(executable()), &bytes, 0o700)?;
+        let skill = info_skill::bundle(&stage)?;
         let marker = obj(vec![
+            (info_skill::KEY, s(skill)),
             ("owner", s("sky-rs")),
             ("version", s(VERSION)),
             ("prefix", s(prefix_text)),
@@ -167,6 +169,10 @@ pub fn install(prefix: &Path, expected: Option<&str>) -> Result<JsonValue, Strin
         ("ok", JsonValue::Bool(true)),
         ("installed", s(prefix_text)),
         (
+            "info_skill",
+            s(prefix.join(info_skill::FILE).display().to_string()),
+        ),
+        (
             "command",
             s(prefix.join(executable()).display().to_string()),
         ),
@@ -183,6 +189,7 @@ pub fn verify(prefix: &Path) -> Result<JsonValue, String> {
     {
         return Err("Not an owned standalone installation".into());
     }
+    info_skill::verify(&root, &marker)?;
     let bin = root.join(executable());
     if !bin.symlink_metadata().is_ok_and(|m| m.is_file())
         || !root
@@ -247,6 +254,9 @@ pub fn uninstall(prefix: &Path, opts: &Opts) -> Result<JsonValue, String> {
     {
         return Err("Run uninstall from the original binary outside this prefix".into());
     }
+    let has_info_skill = util::read_json(&root.join("INSTALL.json"), 8192)?
+        .get(info_skill::KEY)
+        .is_some();
     let allowed: BTreeSet<&str> = [
         executable(),
         "INSTALL.json",
@@ -300,11 +310,16 @@ pub fn uninstall(prefix: &Path, opts: &Opts) -> Result<JsonValue, String> {
                         | "runtime/projects"
                         | "integrations"
                         | super::registration::RECORD_DIR
-                ) || name.starts_with("runs/"))
+                ) || (has_info_skill && matches!(name.as_str(), "skills" | "skills/sky-info"))
+                    || name.starts_with("runs/"))
             {
                 todo.push(path);
             } else if (kind.is_file()
-                && (allowed.contains(name.as_str()) || policy || project_profile || codex_record))
+                && (allowed.contains(name.as_str())
+                    || (has_info_skill && name == info_skill::FILE)
+                    || policy
+                    || project_profile
+                    || codex_record))
                 || (name.starts_with("runs/") && !kind.is_dir())
             {
                 files.push(path);

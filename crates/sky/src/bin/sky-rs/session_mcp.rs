@@ -19,8 +19,8 @@ mod source_set;
 use requests::Catalog;
 
 const GUIDE: &str = concat!(
-    "Delegate once with a short unique ID and checks. Use source_set directly for a package or give exact paths. ",
-    "Sky reads the sources and never applies. Include project on follow-ups for ambiguous IDs."
+    "Code, test or review a PR in a copy. For PRs, read a pinned diff and create only a report. Use a unique ID, focused checks and exact paths or source_set without pre-reading. ",
+    "Require SUCCEEDED. Inspect scope, check results and relevant diff. No routine second review or auto-apply."
 );
 #[cfg(test)]
 use sky::mcp_server::rpc::{Frame, MAX_MESSAGE_BYTES as MAX_RPC};
@@ -401,8 +401,14 @@ fn tools(base: &Path, grants: &SessionGrants, client: sky::mcp_server::ClientGui
         ),
     ])];
     for (name, description) in [
-        ("sky_status", "Read current job state"),
-        ("sky_result", "Read candidate and final receipt"),
+        (
+            "sky_status",
+            "Check an interrupted request by project and original ID.",
+        ),
+        (
+            "sky_result",
+            "Recover a missing result or full usage by project and original ID.",
+        ),
         ("sky_cancel", "Cancel the job cooperatively"),
     ] {
         out.push(util::obj(vec![
@@ -821,7 +827,7 @@ pub fn serve(base: &Path, opts: &Opts) -> Result<i32, String> {
                         (
                             "instructions",
                             util::s(
-                                "Call sky_delegate once with the goal, scope and checks. For a known package use source_set without listing files. Await the receipt without polling. Review the candidate before applying.",
+                                "Call sky_delegate once. Await the receipt without polling. Reuse passed checks. Expand review for risk, coverage gaps or explicit requirements. For questions about Sky see https://github.com/teo-nex/Sky#readme",
                             ),
                         ),
                     ]),

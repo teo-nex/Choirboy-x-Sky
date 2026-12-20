@@ -21,6 +21,7 @@ mod engine;
 mod google;
 mod guided;
 mod image;
+mod info_skill;
 mod install;
 mod live_log;
 mod net;
@@ -634,9 +635,10 @@ Clear this installation's ChatGPT session and attempt remote revocation.
             r#"usage: sky-rs agent-config [-h] [--base DIR] [--codex | --client NAME [--compact-replies]]
 
 Print MCP settings for this installation. --client prints a native configuration fragment
-for pi, omp, hermes, dsh, opencode or command-code. --codex also installs them in the
-current Codex profile when the existing configuration can be updated safely.
-For enabled Code Mode, registrations default unset exec waits to 120s profile-wide.
+for pi, omp, hermes, dsh, opencode or command-code. --codex registers Sky MCP
+and the short sky-info skill in the current Codex profile. Existing custom
+skills are preserved. Check info_skill.status in the response.
+For enabled Code Mode, registrations default unset exec waits to 300s profile-wide.
 Explicit waits take precedence. Restart the client to load changes.
 "#
         }
@@ -718,15 +720,17 @@ Run one disposable model-backed task end to end. This may consume model quota.
             r#"usage: sky-rs benchmark [-h] --against codex --codex-home DIR --model MODEL
                        --allow-model-calls [--codex-bin PATH] [--reasoning-effort LEVEL]
 
-Run two real model-backed comparison arms and write BENCHMARK.json. This is not
-an installation readiness check and may consume substantial quota.
+Run two real model-backed comparison arms and write BENCHMARK.json. This may
+consume substantial quota. Use the archive helper sky_costs.py with --rates
+to estimate both arms offline, including reported cache hits and worker usage.
 "#
         }
         "install" => {
             r#"usage: sky-rs install [-h] --prefix DIR [--sha256 HEX] [--configure SETUP_OPTIONS]
 
-Install the current executable into a new absolute private prefix. --sha256
-checks the running binary before installation.
+Install the current executable and skills/sky-info/SKILL.md into a new private
+absolute prefix. --sha256 checks the running binary before installation.
+Run agent-config --codex after setup to register them in a Codex profile.
 With --configure choose setup options here, including --provider, --headless
 and --engine. For saved accounts run login then setup separately. See setup --help.
 "#
@@ -734,7 +738,7 @@ and --engine. For saved accounts run login then setup separately. See setup --he
         "verify" => {
             r#"usage: sky-rs verify [-h] [--base DIR]
 
-Verify the owned installation receipt and installed executable digest.
+Verify the installation receipt, executable and bundled skill digests.
 "#
         }
         "prepare-image" => {

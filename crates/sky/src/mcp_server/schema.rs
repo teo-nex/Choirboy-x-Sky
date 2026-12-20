@@ -189,7 +189,7 @@ pub(super) fn tools_for_client(guide: ClientGuide) -> JsonValue {
             ),
             tool_schema(
                 "sky_run",
-                &guide.terminal("Submit one coding worker and wait for its terminal status and candidate. If the caller identified a brief in the project, reference it and add only instructions missing from that brief. The worker reads the files. request_id is idempotent. The candidate is never applied automatically."),
+                &guide.terminal("Run one worker and await its terminal status and candidate. Reference an existing brief and add only missing constraints. The worker reads the files. Check the receipt and relevant diff. No routine second review. request_id is idempotent. The candidate is never applied automatically."),
                 vec![("request_id".into(), id_prop()), ("task".into(), task_prop()), ("summary_only".into(), summary_prop())],
                 &["request_id", "task"],
             ),

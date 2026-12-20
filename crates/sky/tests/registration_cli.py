@@ -9,6 +9,8 @@ import tempfile
 import tomllib
 
 BINARY = Path(sys.argv[1]).resolve()
+SKILL = Path("skills/sky-info/SKILL.md")
+SOURCE = Path(__file__).resolve().parents[1] / SKILL
 WAIT_DIRECTIVE = '// @exec: {"yield_time_ms": 720000}'
 
 
@@ -43,6 +45,11 @@ def start_registered(entry, profile, terminal_tools):
     assert (WAIT_DIRECTIVE in instructions) == expected_namespace_directive, instructions
     descriptions = {t["name"]: t["description"] for t in responses[2]["tools"]}
     assert descriptions, responses
+    if "sky_delegate" in terminal_tools:
+        assert "https://github.com/teo-nex/Sky" in instructions and "without polling" in instructions
+        assert "relevant diff" in descriptions["sky_delegate"]
+        assert "review a PR" in descriptions["sky_delegate"] and "pinned diff" in descriptions["sky_delegate"]
+        assert "original ID" in descriptions["sky_result"]
     assert {name for name, text in descriptions.items() if WAIT_DIRECTIVE in text} == terminal_tools, descriptions
     for name in terminal_tools:
         assert "check isError" in descriptions[name], (name, descriptions[name])
@@ -64,9 +71,12 @@ def native_catalog_survives_model_change(binary, base, profile):
             process.stdin.flush()
             return json.loads(process.stdout.readline())["result"]
         try:
-            request(1, "initialize", {"clientInfo": {"name": "pi", "version": "fixture"}})
+            init = request(1, "initialize", {"clientInfo": {"name": "pi", "version": "fixture"}})
+            assert "https://github.com/teo-nex/Sky" in init["instructions"]
+            assert "coverage gaps" in init["instructions"] and "without polling" in init["instructions"]
             first = request(2, "tools/list", {})
             description = first["tools"][0]["description"]
+            assert "SUCCEEDED" in description and "relevant diff" in description and "second review" in description
             assert "functions.exec" not in description and "Configured worker model" not in description
             changed = json.loads(original)
             changed["model"] = "new-worker"
@@ -85,8 +95,27 @@ with tempfile.TemporaryDirectory() as tmp:
     profile = root / "first profile"
     profile.mkdir()
     target = profile / "config.toml"
-    cli(outer, profile, "install", "--prefix", base)
+    for subcommand, term in (("agent-config", "sky-info"), ("install", "SKILL.md"),
+                             ("benchmark", "sky_costs.py")):
+        help_text = subprocess.check_output([outer, subcommand, "--help"], text=True)
+        assert term in help_text
+    installed_receipt = cli(outer, profile, "install", "--prefix", base)
+    bundled = base / SKILL
+    assert bundled.is_file() and bundled.read_bytes() == SOURCE.read_bytes()
+    guide = bundled.read_text(encoding="utf-8")
+    assert len(guide.splitlines()) <= 10
+    for term in ("Sky#readme", "releases/latest", "docs/RESULTS.md", "Luna 6", "PR review",
+                 "pinned diff", "SUCCEEDED", "user benchmarks", "API USD", "parent + all workers",
+                 "failures and retries", "uncached, cached and output", "sky_costs.py", "Flag missing data"):
+        assert term in guide, term
+    assert Path(installed_receipt["info_skill"]).samefile(bundled)
+    assert not (profile / "skills").exists()
+    bundled.write_bytes(b"edited")
+    cli(outer, profile, "verify", "--base", base, ok=False)
+    bundled.write_bytes(SOURCE.read_bytes())
+    cli(outer, profile, "verify", "--base", base)
     cli(outer, profile, "setup", "--base", base, "--engine", "host", "--model", "fixture")
+    cli(outer, profile, "agent-config", "--base", base)
     native_catalog_survives_model_change(outer, base, profile)
     register = ("agent-config", "--base", base, "--codex")
 
@@ -97,6 +126,7 @@ with tempfile.TemporaryDirectory() as tmp:
         target.write_bytes(conflict.encode())
         cli(outer, profile, *register, ok=False)
         assert target.read_bytes() == conflict.encode()
+        assert not (profile / "skills").exists()
     print("K07: three valid conflicting forms preserved byte-for-byte", flush=True)
 
     original = (b'# operator profile\n[projects."/a"]\ntrust_level = "trusted"\n'
@@ -104,6 +134,12 @@ with tempfile.TemporaryDirectory() as tmp:
                 b'[mcp_servers.other] # keep\ncommand = "other"\n')
     target.write_bytes(original)
     result = cli(outer, profile, *register)
+    skill = profile / SKILL
+    assert result["client_loaded"] == "unverified"
+    assert result["info_skill"]["status"] == "installed"
+    assert Path(result["info_skill"]["path"]).samefile(skill)
+    assert skill.read_bytes() == SOURCE.read_bytes()
+    original_skill_time = skill.stat().st_mtime_ns
     before = target.read_bytes()
     doc = tomllib.loads(before.decode())
     assert doc["projects"] == {p: {"trust_level": "trusted"} for p in ("/a", "/b")}
@@ -119,6 +155,39 @@ with tempfile.TemporaryDirectory() as tmp:
     assert tomllib.loads(reordered.decode()) == doc
     cli(outer, profile, *register)
     assert target.read_bytes() == reordered
+    assert skill.stat().st_mtime_ns == original_skill_time
+    assert not (root / ".codex" / SKILL).exists()
+    assert not (root / ".agents" / SKILL).exists()
+    assert not (profile / "AGENTS.md").exists()
+    customized = root / "custom profile"
+    cli(outer, customized, *register)
+    (customized / SKILL).write_bytes(b"edited after registration")
+    assert cli(outer, customized, *register)["info_skill"]["status"] == "preserved"
+    for label, content in [("same", SOURCE.read_bytes()), ("foreign", b"existing operator skill")]:
+        preexisting = root / label
+        (preexisting / SKILL).parent.mkdir(parents=True)
+        (preexisting / SKILL).write_bytes(content)
+        state = cli(outer, preexisting, *register)["info_skill"]
+        assert state["status"] == "preserved"
+        assert (preexisting / SKILL).read_bytes() == content
+    sibling = root / "other skills" / "skills" / "mine" / "SKILL.md"
+    sibling.parent.mkdir(parents=True)
+    sibling.write_bytes(b"untouched")
+    cli(outer, root / "other skills", *register)
+    assert (root / "other skills" / SKILL).read_bytes() == SOURCE.read_bytes()
+    if os.name == "posix":
+        outside = root / "external"
+        outside.mkdir()
+        linked = root / "linked profile"
+        linked.mkdir()
+        (linked / "skills").symlink_to(outside, target_is_directory=True)
+        assert cli(outer, linked, *register)["info_skill"]["status"] == "unavailable"
+        assert not list(outside.iterdir())
+        moved = root / "changed path"
+        cli(outer, moved, *register)
+        (moved / SKILL).parent.rename(outside / "sky-info")
+        (moved / "skills" / "sky-info").symlink_to(outside / "sky-info", target_is_directory=True)
+    print("Sky info skill installed once, preserved user content and profile boundaries")
     print("K09/K12/K13: two trusted projects, reordered fields, comma in one argument", flush=True)
 
     # Code Mode decides when to yield before a dynamic tool can answer.
@@ -216,6 +285,14 @@ with tempfile.TemporaryDirectory() as tmp:
             assert "# operator" in config.read_text()
     assert tomllib.loads(edited_config.read_text())["features"]["code_mode"]["default_exec_yield_time_ms"] == 25000
     assert not base.exists() and inline.read_text() == replacement
+    assert not skill.exists()
+    assert (second / SKILL).read_bytes() == SOURCE.read_bytes()
+    assert (customized / SKILL).read_bytes() == b"edited after registration"
+    assert (root / "same" / SKILL).read_bytes() == SOURCE.read_bytes()
+    assert (root / "foreign" / SKILL).read_bytes() == b"existing operator skill"
+    assert sibling.read_bytes() == b"untouched" and not (root / "other skills" / SKILL).exists()
+    if os.name == "posix":
+        assert (outside / "sky-info" / "SKILL.md").read_bytes() == SOURCE.read_bytes()
     assert tomllib.loads(target.read_text()) == expected
     assert original in target.read_bytes() and later.strip() in target.read_bytes()
 
