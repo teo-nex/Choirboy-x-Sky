@@ -4,7 +4,20 @@
 
 use super::*;
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+mod cache;
+mod compaction;
+mod prepared;
+mod projection;
+use cache::{CompactableRead, HistoryCache, ReadRefEntry, ensure_len_cache};
+use compaction::compact_older_read_history;
+use prepared::{PreparedTurn, append_prepared_history};
+#[cfg(test)]
+use projection::project_history_results;
+use projection::{deduplicate_projected_results, project_history_results_with_cache};
+
 fn escaped_char_len(ch: char) -> usize {
     match ch {
         '"' | '\\' | '\x08' | '\t' | '\n' | '\x0C' | '\r' => 2,
@@ -28,8 +41,7 @@ const COMMITTED_REASONING_MAX_BYTES: usize = 16 * 1024;
 const REASONING_ELISION: &str = "[earlier reasoning omitted]\n";
 
 pub(super) fn committed_reasoning(reasoning: &str) -> Cow<'_, str> {
-    if escaped_str_len(reasoning, usize::MAX).unwrap_or(usize::MAX) <= COMMITTED_REASONING_MAX_BYTES
-    {
+    if escaped_str_len(reasoning, COMMITTED_REASONING_MAX_BYTES).is_ok() {
         return Cow::Borrowed(reasoning);
     }
 
@@ -64,28 +76,29 @@ pub(super) fn canonical_json_len(
 // bound the temporary serialization by the existing history cap; only then
 // allocate at most that many bytes and count its exact JSON escaping. The final
 // whole-history check and authority/result validation remain unchanged.
+#[cfg(test)]
 fn canonical_string_len(value: &JsonValue, budget: usize) -> Result<usize, &'static str> {
-    canonical_json_len(value, 0, budget)?;
-    let serialized = json::stringify(value);
+    let inner_len = canonical_json_len(value, 0, budget)?;
+    let serialized = json::stringify_with_capacity(value, inner_len);
     escaped_str_len(&serialized, budget)
 }
 
 pub(crate) const REPEATED_READ_PREFIX: &str = "Same file page as earlier code_read ";
 pub(crate) const COMPACTED_READ_PREFIX: &str = "Earlier code_read compacted ";
+const REPEATED_READ_SUFFIX: &str = ". Use that result for the page text.";
 const COMPACT_MIN_TEXT_BYTES: usize = 256;
 
-#[derive(Eq, Hash, PartialEq)]
-struct ReadPage {
+#[derive(Clone, Eq, Hash, PartialEq)]
+struct ReadPageMeta {
     path: String,
     range: [Option<String>; 3],
     sha256: String,
     truncated: bool,
     next: Option<String>,
-    text: String,
 }
 
-impl ReadPage {
-    fn from_result(args: &JsonValue, result: &JsonValue) -> Option<Self> {
+impl ReadPageMeta {
+    fn from_result<'a>(args: &JsonValue, result: &'a JsonValue) -> Option<(Self, &'a str)> {
         if result.get("ok")?.as_bool() != Some(true) {
             return None;
         }
@@ -97,26 +110,46 @@ impl ReadPage {
         if range[0].is_none() && range[2].is_none() {
             range[0] = Some("1".into());
         }
-        Some(Self {
-            path: result.get("path")?.as_str()?.into(),
-            range,
-            sha256: result.get("sha256")?.as_str()?.into(),
-            truncated: result.get("truncated")?.as_bool()?,
-            next: result
-                .get("next")
-                .and_then(JsonValue::as_str)
-                .map(str::to_owned),
-            text: text.into(),
-        })
+        Some((
+            Self {
+                path: result.get("path")?.as_str()?.into(),
+                range,
+                sha256: result.get("sha256")?.as_str()?.into(),
+                truncated: result.get("truncated")?.as_bool()?,
+                next: result
+                    .get("next")
+                    .and_then(JsonValue::as_str)
+                    .map(str::to_owned),
+            },
+            text,
+        ))
     }
+}
+
+fn parse_repeated_read_target(text: &str) -> Option<String> {
+    let rest = text.strip_prefix(REPEATED_READ_PREFIX)?;
+    let quoted = rest.strip_suffix(REPEATED_READ_SUFFIX)?;
+    match json::parse(quoted) {
+        Ok(JsonValue::String(id)) => Some(id),
+        _ => None,
+    }
+}
+
+/// Exact inverse of `invalidate_read_references`: matches only the canonical
+/// quoted reference string that `invalidate_read_references` would rewrite.
+fn exact_canonical_reference(text: &str) -> Option<String> {
+    let rest = text.strip_prefix(REPEATED_READ_PREFIX)?;
+    let quoted = rest.strip_suffix(REPEATED_READ_SUFFIX)?;
+    let Ok(JsonValue::String(id)) = json::parse(quoted) else {
+        return None;
+    };
+    let canonical = json::stringify(&JsonValue::String(id.clone()));
+    (canonical == quoted).then_some(id)
 }
 
 /// Four consecutive turns spent reading only the same unchanged page.
 pub(super) fn stalled_on_read(turns: &[one_turn::Outcome]) -> bool {
-    let Some(last) = turns.last_chunk::<4>() else {
-        return false;
-    };
-    let page = |turn: &one_turn::Outcome| {
+    fn page(turn: &one_turn::Outcome) -> Option<(ReadPageMeta, &str)> {
         let [call] = turn.tool_calls.as_slice() else {
             return None;
         };
@@ -126,7 +159,10 @@ pub(super) fn stalled_on_read(turns: &[one_turn::Outcome]) -> bool {
         if turn.error.is_some() || call.name != "code_read" {
             return None;
         }
-        ReadPage::from_result(&call.arguments, result)
+        ReadPageMeta::from_result(&call.arguments, result)
+    }
+    let Some(last) = turns.last_chunk::<4>() else {
+        return false;
     };
     let Some(first) = page(&last[0]) else {
         return false;
@@ -134,90 +170,6 @@ pub(super) fn stalled_on_read(turns: &[one_turn::Outcome]) -> bool {
     last[1..]
         .iter()
         .all(|turn| page(turn).as_ref() == Some(&first))
-}
-
-fn previous_read_pages(history: &JsonValue) -> HashMap<ReadPage, String> {
-    let mut pages = HashMap::new();
-    let mut reads = HashMap::new();
-    for message in history.as_array().into_iter().flatten() {
-        match message.get("role").and_then(JsonValue::as_str) {
-            Some("assistant") => {
-                reads.clear();
-                let calls = message.get("tool_calls").and_then(JsonValue::as_array);
-                for call in calls.into_iter().flatten() {
-                    let Some(id) = call.get("id").and_then(JsonValue::as_str) else {
-                        continue;
-                    };
-                    let Some(function) = call.get("function") else {
-                        continue;
-                    };
-                    if function.get("name").and_then(JsonValue::as_str) == Some("code_read")
-                        && let Some(args) = function.get("arguments").and_then(JsonValue::as_str)
-                    {
-                        reads.insert(id, args);
-                    }
-                }
-            }
-            Some("tool") => {
-                let Some(id) = message.get("tool_call_id").and_then(JsonValue::as_str) else {
-                    continue;
-                };
-                let Some(args) = reads.remove(id).and_then(|raw| json::parse(raw).ok()) else {
-                    continue;
-                };
-                let Some(content) = message.get("content").and_then(JsonValue::as_str) else {
-                    continue;
-                };
-                let Ok(result) = json::parse(content) else {
-                    continue;
-                };
-                if let Some(page) = ReadPage::from_result(&args, &result) {
-                    pages.entry(page).or_insert_with(|| id.to_owned());
-                }
-            }
-            _ => reads.clear(),
-        }
-    }
-    pages
-}
-
-fn project_history_results(
-    committed: &JsonValue,
-    turn: &one_turn::Outcome,
-    public_checks: &[String],
-    budget: usize,
-) -> Result<Vec<JsonValue>, &'static str> {
-    let mut pages = if turn.tool_calls.iter().any(|call| call.name == "code_read") {
-        previous_read_pages(committed)
-    } else {
-        HashMap::new()
-    };
-    turn.tool_results
-        .iter()
-        .enumerate()
-        .map(|(index, raw)| {
-            let call = turn.tool_calls.get(index).ok_or(CONTEXT_LIMIT)?;
-            let mut result = crate::model_tool_result::project(call, raw, public_checks, budget)?;
-            if call.name == "code_read"
-                && let Some(page) = ReadPage::from_result(&call.arguments, &result)
-            {
-                if let Some(id) = pages.get(&page) {
-                    let id = json::stringify(&JsonValue::String(id.clone()));
-                    let reference =
-                        format!("{REPEATED_READ_PREFIX}{id}. Use that result for the page text.");
-                    if escaped_str_len(&reference, budget)? < escaped_str_len(&page.text, budget)?
-                        && let JsonValue::Object(fields) = &mut result
-                        && let Some((_, value)) = fields.iter_mut().find(|(key, _)| key == "text")
-                    {
-                        *value = JsonValue::String(reference);
-                    }
-                } else {
-                    pages.insert(page, call.id.clone());
-                }
-            }
-            Ok(result)
-        })
-        .collect()
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -236,229 +188,50 @@ pub(super) fn receipt_budget(verified: bool, history_budget: usize) -> usize {
     }
 }
 
-// A deduplicated page is useful only while the original text remains available.
-fn invalidate_read_references(messages: &mut [JsonValue], id: &str) {
-    let quoted = json::stringify(&JsonValue::String(id.to_owned()));
-    let reference = format!("{REPEATED_READ_PREFIX}{quoted}. Use that result for the page text.");
-    for message in messages {
-        if message.get("role").and_then(JsonValue::as_str) != Some("tool") {
-            continue;
-        }
-        let JsonValue::Object(fields) = message else {
-            continue;
-        };
-        let Some((_, JsonValue::String(content))) = fields.iter_mut().find(|(k, _)| k == "content")
-        else {
-            continue;
-        };
-        if !content.contains(REPEATED_READ_PREFIX) {
-            continue;
-        }
-        let Ok(JsonValue::Object(mut result)) = json::parse(content) else {
-            continue;
-        };
-        let Some((_, value)) = result.iter_mut().find(|(k, _)| k == "text") else {
-            continue;
-        };
-        if value.as_str() == Some(&reference) {
-            *value = JsonValue::String(format!(
-                "{COMPACTED_READ_PREFIX}(referenced page); re-read the required range."
-            ));
-            *content = json::stringify(&JsonValue::Object(result));
-        }
-    }
+pub(super) struct CommitLimits<'a> {
+    pub(super) budget: usize,
+    pub(super) deadline: Deadline,
+    pub(super) cancel: &'a AtomicBool,
 }
 
-// When appending the next tool turn would exceed the context budget, replace
-// the body text of the oldest committed `code_read` tool messages with short
-// stubs until the new exchange fits. Leaves system/user messages, mutations,
-// verification receipts, and any read page referenced by the current turn
-// intact. Never runs when the turn already fits, preserving prompt-cache
-// prefixes on the fast path.
-fn compact_older_read_history(
-    committed: &mut JsonValue,
-    turn: &one_turn::Outcome,
-    results: &[JsonValue],
-    budget: usize,
-    notices: &mut BudgetNotices,
-) -> Option<usize> {
-    let mut protected_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for res in results {
-        if let Some(text) = res.get("text").and_then(JsonValue::as_str)
-            && let Some(rest) = text.strip_prefix(REPEATED_READ_PREFIX)
-            && let Some(quoted) = rest.strip_suffix(". Use that result for the page text.")
-            && let Ok(JsonValue::String(id)) = json::parse(quoted)
-        {
-            protected_ids.insert(id);
-        }
-    }
-
-    let mut candidate = committed.clone();
-    if !notices.indices.is_empty() {
-        let JsonValue::Array(messages) = &mut candidate else {
-            return None;
-        };
-        for &idx in notices.indices.iter().rev() {
-            messages.remove(idx);
-        }
-        if let Ok(len) = projected_pair_len(&candidate, turn, results, budget) {
-            notices.indices.clear();
-            *committed = candidate;
-            return Some(len);
-        }
-    }
-    let msg_count = match &candidate {
-        JsonValue::Array(messages) => messages.len(),
-        _ => return None,
-    };
-
-    let mut read_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut compacted_reads: usize = 0;
-    let mut saved_bytes: usize = 0;
-
-    for idx in 0..msg_count {
-        let mut did_compact = false;
-        if let JsonValue::Array(messages) = &mut candidate {
-            let role = messages[idx]
-                .get("role")
-                .and_then(JsonValue::as_str)
-                .unwrap_or("");
-            if role == "assistant" {
-                read_ids.clear();
-                if let Some(calls) = messages[idx]
-                    .get("tool_calls")
-                    .and_then(JsonValue::as_array)
-                {
-                    for call in calls {
-                        let is_read = call
-                            .get("function")
-                            .and_then(|f| f.get("name"))
-                            .and_then(JsonValue::as_str)
-                            == Some("code_read");
-                        if is_read && let Some(id) = call.get("id").and_then(JsonValue::as_str) {
-                            read_ids.insert(id.to_owned());
-                        }
-                    }
-                }
-                continue;
-            }
-            if role != "tool" {
-                read_ids.clear();
-                continue;
-            }
-
-            let Some(call_id) = messages[idx]
-                .get("tool_call_id")
-                .and_then(JsonValue::as_str)
-                .map(str::to_owned)
-            else {
-                continue;
-            };
-            if !read_ids.remove(&call_id) || protected_ids.contains(&call_id) {
-                continue;
-            }
-
-            let Some(old_content) = messages[idx]
-                .get("content")
-                .and_then(JsonValue::as_str)
-                .map(str::to_owned)
-            else {
-                continue;
-            };
-            let Ok(mut parsed) = json::parse(&old_content) else {
-                continue;
-            };
-            if parsed.get("ok").and_then(JsonValue::as_bool) != Some(true) {
-                continue;
-            }
-            let Some(orig_text) = parsed.get("text").and_then(JsonValue::as_str) else {
-                continue;
-            };
-            if orig_text.len() <= COMPACT_MIN_TEXT_BYTES
-                || orig_text.starts_with(REPEATED_READ_PREFIX)
-                || orig_text.starts_with(COMPACTED_READ_PREFIX)
-            {
-                continue;
-            }
-            let orig_bytes = orig_text.len();
-            let path_label = parsed
-                .get("path")
-                .and_then(JsonValue::as_str)
-                .map(|p| json::stringify(&JsonValue::String(p.to_owned())))
-                .unwrap_or_else(|| "\"file\"".to_owned());
-            let stub = format!(
-                "{COMPACTED_READ_PREFIX}({orig_bytes} bytes for {path_label}) to fit context budget; re-read a specific line range if needed."
-            );
-            if stub.len() >= orig_bytes {
-                continue;
-            }
-            if let JsonValue::Object(fields) = &mut parsed {
-                if let Some((_, value)) = fields.iter_mut().find(|(k, _)| k == "text") {
-                    *value = JsonValue::String(stub);
-                } else {
-                    continue;
-                }
-            } else {
-                continue;
-            }
-            let new_content = json::stringify(&parsed);
-            if new_content.len() >= old_content.len() {
-                continue;
-            }
-            let delta = old_content.len() - new_content.len();
-            if let JsonValue::Object(fields) = &mut messages[idx]
-                && let Some((_, value)) = fields.iter_mut().find(|(k, _)| k == "content")
-            {
-                *value = JsonValue::String(new_content);
-            }
-            invalidate_read_references(&mut messages[idx + 1..], &call_id);
-            compacted_reads += 1;
-            saved_bytes += delta;
-            did_compact = true;
-        }
-
-        if did_compact && let Ok(len) = projected_pair_len(&candidate, turn, results, budget) {
-            notices.indices.clear();
-            *committed = candidate;
-            crate::telemetry::emit(
-                "history_compacted",
-                &[
-                    ("compacted_reads", crate::telemetry::number(compacted_reads)),
-                    ("saved_bytes", crate::telemetry::number(saved_bytes)),
-                ],
-            );
-            return Some(len);
-        }
-    }
-
-    None
-}
-
-// Call only after validating the raw receipts, matching call IDs, and
-// checking the tool session. The raw turn is always retained for audit and
-// delivery. Only a next model request needs the projected exchange to fit.
-pub(super) fn commit_validated_tool_turn(
+fn commit_deduplicated_results(
     notices: &mut BudgetNotices,
     committed: &mut JsonValue,
     turn: &one_turn::Outcome,
-    checks: &[String],
-    budget: usize,
-    deadline: Deadline,
-    cancel: &AtomicBool,
+    complete: bool,
+    results: Result<Vec<(JsonValue, Option<ReadPageMeta>)>, &'static str>,
+    limits: CommitLimits<'_>,
 ) -> Result<ToolTurn, &'static str> {
-    let complete = crate::model_completion::verified(turn, checks);
-    let append = project_history_results(committed, turn, checks, receipt_budget(complete, budget))
-        .and_then(|results| {
-            let len = match projected_pair_len(committed, turn, &results, budget) {
-                Ok(len) => len,
-                Err(CONTEXT_LIMIT) if !complete => {
-                    compact_older_read_history(committed, turn, &results, budget, notices)
-                        .ok_or(CONTEXT_LIMIT)?
-                }
-                Err(error) => return Err(error),
-            };
-            append_projected_history(committed, turn, results, budget, len)
-        });
+    let CommitLimits {
+        budget,
+        deadline,
+        cancel,
+    } = limits;
+    let append = results.and_then(|results| {
+        let (base_len, old_count) = {
+            let cache = ensure_len_cache(committed, notices)?;
+            (cache.canonical_len, cache.msg_count)
+        };
+        // Capture protected reference targets before `results` is moved into `PreparedTurn`.
+        let mut protected_ids: HashSet<String> = HashSet::new();
+        for (res, _) in &results {
+            if let Some(text) = res.get("text").and_then(JsonValue::as_str)
+                && let Some(id) = parse_repeated_read_target(text)
+            {
+                protected_ids.insert(id);
+            }
+        }
+        let prepared = PreparedTurn::from_projected(turn, results, budget)?;
+        let len = match prepared.total_for(base_len, old_count, budget) {
+            Ok(len) => len,
+            Err(CONTEXT_LIMIT) if !complete => {
+                compact_older_read_history(committed, &prepared, &protected_ids, budget, notices)
+                    .ok_or(CONTEXT_LIMIT)?
+            }
+            Err(error) => return Err(error),
+        };
+        append_prepared_history(committed, turn, prepared, budget, len, notices)
+    });
     if cancel.load(Ordering::Acquire) {
         return Err(CANCELLED);
     }
@@ -475,6 +248,61 @@ pub(super) fn commit_validated_tool_turn(
         }),
         Err(error) => Err(error),
     }
+}
+
+/// Commit a turn whose raw tool receipts have ALREADY been validated and
+/// projected via `model_tool_result::project` under `receipt_budget(complete, budget)`.
+/// Eliminates the second redundant `model_tool_result::validate` pass in `Session::consume`.
+pub(super) fn commit_projected_tool_turn(
+    notices: &mut BudgetNotices,
+    committed: &mut JsonValue,
+    turn: &one_turn::Outcome,
+    projected_results: Vec<JsonValue>,
+    complete: bool,
+    limits: CommitLimits<'_>,
+) -> Result<ToolTurn, &'static str> {
+    let results = deduplicate_projected_results(
+        committed,
+        turn,
+        projected_results,
+        receipt_budget(complete, limits.budget),
+        Some(notices),
+    );
+    commit_deduplicated_results(notices, committed, turn, complete, results, limits)
+}
+
+// Call only after validating the raw receipts, matching call IDs, and
+// checking the tool session. The raw turn is always retained for audit and
+// delivery. Only a next model request needs the projected exchange to fit.
+pub(super) fn commit_validated_tool_turn(
+    notices: &mut BudgetNotices,
+    committed: &mut JsonValue,
+    turn: &one_turn::Outcome,
+    checks: &[String],
+    budget: usize,
+    deadline: Deadline,
+    cancel: &AtomicBool,
+) -> Result<ToolTurn, &'static str> {
+    let complete = crate::model_completion::verified(turn, checks);
+    let results = project_history_results_with_cache(
+        committed,
+        turn,
+        checks,
+        receipt_budget(complete, budget),
+        Some(notices),
+    );
+    commit_deduplicated_results(
+        notices,
+        committed,
+        turn,
+        complete,
+        results,
+        CommitLimits {
+            budget,
+            deadline,
+            cancel,
+        },
+    )
 }
 
 pub(super) fn report_history_limit(history: &JsonValue, limit: usize) {
@@ -494,6 +322,7 @@ pub(super) fn report_history_limit(history: &JsonValue, limit: usize) {
 // appended only when committed is an array (committed always is one here), and
 // any length above the budget is CONTEXT_LIMIT. Returns the combined canonical
 // length and the resulting element count.
+#[cfg(test)]
 pub(super) fn correction_committed_len(
     committed: &JsonValue,
     partial: Option<&JsonValue>,
@@ -520,213 +349,58 @@ pub(super) fn correction_committed_len(
     Ok((combined, base_count + 1))
 }
 
-#[cfg(test)]
-fn history_pair_len(
-    committed: &JsonValue,
-    turn: &one_turn::Outcome,
-    public_checks: &[String],
-    budget: usize,
-) -> Result<usize, &'static str> {
-    let results = project_history_results(committed, turn, public_checks, budget)?;
-    projected_pair_len(committed, turn, &results, budget)
-}
-
-fn projected_pair_len(
-    committed: &JsonValue,
-    turn: &one_turn::Outcome,
-    results: &[JsonValue],
-    budget: usize,
-) -> Result<usize, &'static str> {
-    let mut total: usize = canonical_json_len(committed, 0, budget)?;
-    let old_count = match committed {
-        JsonValue::Array(a) => a.len(),
-        _ => return Err(CONTEXT_LIMIT),
-    };
-
-    // Assistant message:
-    // Base object: {"role":"assistant","content":null,"tool_calls":[]} -> 51 bytes
-    let mut assistant_len: usize = 51;
-    if let Some(c) = &turn.content {
-        let esc = escaped_str_len(c, budget)?;
-        // replace null (4) with escaped string
-        assistant_len = assistant_len.checked_sub(4).ok_or(CONTEXT_LIMIT)?;
-        assistant_len = assistant_len.checked_add(esc).ok_or(CONTEXT_LIMIT)?;
-    }
-    if let Some(reasoning) = &turn.reasoning_content {
-        let committed = committed_reasoning(reasoning);
-        assistant_len = assistant_len
-            .checked_add(",\"reasoning_content\":".len())
-            .ok_or(CONTEXT_LIMIT)?
-            .checked_add(escaped_str_len(committed.as_ref(), budget)?)
-            .ok_or(CONTEXT_LIMIT)?;
-    }
-
-    let n_calls = turn.tool_calls.len();
-    if n_calls > 0 {
-        // tool_calls array inner commas: (n_calls - 1)
-        assistant_len = assistant_len
-            .checked_add(n_calls.checked_sub(1).ok_or(CONTEXT_LIMIT)?)
-            .ok_or(CONTEXT_LIMIT)?;
-    }
-
-    for call in &turn.tool_calls {
-        let id_len = escaped_str_len(&call.id, budget)?;
-        let name_len = escaped_str_len(&call.name, budget)?;
-        let args_esc = canonical_string_len(&call.arguments, budget)?;
-
-        // Base call empty strings total: 65 bytes (with 3 empty strings = 2+2+2 = 6 bytes)
-        // Sub 6, add id_len + name_len + args_esc
-        let call_len = 65usize
-            .checked_sub(6)
-            .ok_or(CONTEXT_LIMIT)?
-            .checked_add(id_len)
-            .ok_or(CONTEXT_LIMIT)?
-            .checked_add(name_len)
-            .ok_or(CONTEXT_LIMIT)?
-            .checked_add(args_esc)
-            .ok_or(CONTEXT_LIMIT)?;
-
-        assistant_len = assistant_len.checked_add(call_len).ok_or(CONTEXT_LIMIT)?;
-        if assistant_len > budget {
-            return Err(CONTEXT_LIMIT);
-        }
-    }
-
-    if old_count > 0 {
-        total = total.checked_add(1).ok_or(CONTEXT_LIMIT)?; // separator comma
-    }
-    total = total.checked_add(assistant_len).ok_or(CONTEXT_LIMIT)?;
-    if total > budget {
-        return Err(CONTEXT_LIMIT);
-    }
-
-    // Tool messages:
-    for (i, projected) in results.iter().enumerate() {
-        total = total.checked_add(1).ok_or(CONTEXT_LIMIT)?; // separator comma
-        let call = turn.tool_calls.get(i).ok_or(CONTEXT_LIMIT)?;
-        let id_len = escaped_str_len(&call.id, budget)?;
-        let res_esc = canonical_string_len(projected, budget)?;
-
-        // Base tool message empty strings: 46 bytes (with 2 empty strings = 2+2 = 4 bytes)
-        let tool_len = 46usize
-            .checked_sub(4)
-            .ok_or(CONTEXT_LIMIT)?
-            .checked_add(id_len)
-            .ok_or(CONTEXT_LIMIT)?
-            .checked_add(res_esc)
-            .ok_or(CONTEXT_LIMIT)?;
-
-        total = total.checked_add(tool_len).ok_or(CONTEXT_LIMIT)?;
-        if total > budget {
-            return Err(CONTEXT_LIMIT);
-        }
-    }
-
-    Ok(total)
-}
-
-// Construct and admit the assistant/tool history pair without deep-cloning
-// the committed history. `projected_pair_len` must already have measured the
-// same committed history, turn, projections and budget. The committed items
-// are moved only after that fallible pre-measurement has succeeded; the
-// post-construction canonical measurement remains the authoritative budget
-// check. If it fails or disagrees with the exact projection, the appended
-// suffix is removed and the original committed items are restored before the
-// error is returned.
-fn append_projected_history(
+/// Atomically validate and append an optional partial assistant message plus a
+/// feedback message while maintaining the incremental `HistoryCache` in O(|new|).
+pub(super) fn append_feedback_tracked(
+    notices: &mut BudgetNotices,
     committed: &mut JsonValue,
-    turn: &one_turn::Outcome,
-    results: Vec<JsonValue>,
+    partial: Option<JsonValue>,
+    feedback: JsonValue,
     budget: usize,
-    projected_len: usize,
 ) -> Result<(), &'static str> {
-    let mut tool_calls_arr = Vec::with_capacity(turn.tool_calls.len());
-    for call in &turn.tool_calls {
-        let args_canonical = json::stringify(&call.arguments);
-        let func_obj = JsonValue::Object(vec![
-            ("name".to_string(), JsonValue::String(call.name.clone())),
-            ("arguments".to_string(), JsonValue::String(args_canonical)),
-        ]);
-        let tc_obj = JsonValue::Object(vec![
-            ("id".to_string(), JsonValue::String(call.id.clone())),
-            (
-                "type".to_string(),
-                JsonValue::String("function".to_string()),
-            ),
-            ("function".to_string(), func_obj),
-        ]);
-        tool_calls_arr.push(tc_obj);
-    }
-
-    let assistant_content = match &turn.content {
-        Some(c) => JsonValue::String(c.clone()),
-        None => JsonValue::Null,
-    };
-
-    let mut assistant_msg = JsonValue::Object(vec![
-        (
-            "role".to_string(),
-            JsonValue::String("assistant".to_string()),
-        ),
-        ("content".to_string(), assistant_content),
-        ("tool_calls".to_string(), JsonValue::Array(tool_calls_arr)),
-    ]);
-
-    if let Some(reasoning) = &turn.reasoning_content
-        && let JsonValue::Object(fields) = &mut assistant_msg
-    {
-        fields.push((
-            "reasoning_content".to_string(),
-            JsonValue::String(committed_reasoning(reasoning).into_owned()),
-        ));
-    }
-
-    let mut tool_msgs = Vec::with_capacity(turn.tool_results.len());
-    for (call, projected) in turn.tool_calls.iter().zip(results) {
-        let res_canonical = json::stringify(&projected);
-        let tool_msg = JsonValue::Object(vec![
-            ("role".to_string(), JsonValue::String("tool".to_string())),
-            (
-                "tool_call_id".to_string(),
-                JsonValue::String(call.id.clone()),
-            ),
-            ("content".to_string(), JsonValue::String(res_canonical)),
-        ]);
-        tool_msgs.push(tool_msg);
-    }
-
-    let previous = std::mem::replace(committed, JsonValue::Null);
-    let mut candidate_msgs = match previous {
-        JsonValue::Array(arr) => arr,
-        other => {
-            // projected_pair_len rejects a non-array committed history before
-            // this helper can normally be reached. Fail closed without
-            // discarding the value if that invariant is ever broken.
-            *committed = other;
+    let (base_len, base_count) = if matches!(committed, JsonValue::Array(_)) {
+        let cache = ensure_len_cache(committed, notices)?;
+        if cache.canonical_len > budget {
             return Err(CONTEXT_LIMIT);
         }
-    };
-    let old_count = candidate_msgs.len();
-    candidate_msgs.push(assistant_msg);
-    candidate_msgs.extend(tool_msgs);
-    let candidate_val = JsonValue::Array(candidate_msgs);
-    let post_len = canonical_json_len(&candidate_val, 0, budget);
-
-    let JsonValue::Array(mut candidate_msgs) = candidate_val else {
-        unreachable!("candidate history was constructed as an array")
-    };
-    let outcome = match post_len {
-        Ok(actual_len) if actual_len == projected_len => Ok(()),
-        Ok(_) => Err(PROTOCOL_ERROR),
-        Err(error) => Err(error),
-    };
-    if outcome.is_ok() {
-        *committed = JsonValue::Array(candidate_msgs);
+        (cache.canonical_len, cache.msg_count)
     } else {
-        candidate_msgs.truncate(old_count);
-        *committed = JsonValue::Array(candidate_msgs);
+        let base_len = canonical_json_len(committed, 0, budget)?;
+        (base_len, 0)
+    };
+
+    let (used, count) = if let Some(p) = &partial
+        && matches!(committed, JsonValue::Array(_))
+    {
+        let partial_len = canonical_json_len(p, 0, budget)?;
+        let comma = usize::from(base_count > 0);
+        let combined = base_len
+            .checked_add(comma)
+            .and_then(|l| l.checked_add(partial_len))
+            .filter(|&l| l <= budget)
+            .ok_or(CONTEXT_LIMIT)?;
+        (combined, base_count + 1)
+    } else {
+        (base_len, base_count)
+    };
+
+    let needed = canonical_json_len(&feedback, 0, budget)?;
+    let final_len = used
+        .checked_add(usize::from(count > 0))
+        .and_then(|n| n.checked_add(needed))
+        .filter(|&n| n <= budget)
+        .ok_or(CONTEXT_LIMIT)?;
+
+    let JsonValue::Array(messages) = committed else {
+        return Err(PROTOCOL_ERROR);
+    };
+    messages.extend(partial);
+    messages.push(feedback);
+    if let Some(cache) = &mut notices.cache {
+        cache.msg_count = messages.len();
+        cache.canonical_len = final_len;
     }
-    outcome
+    Ok(())
 }
 
 // Two append-only reminders for long jobs. A reminder is optional: it cannot
@@ -749,6 +423,13 @@ pub(super) struct BudgetNotices {
     stage: u8,
     // These are positions of notices inserted by this run. User input is never identified by text.
     indices: Vec<usize>,
+    cache: Option<HistoryCache>,
+}
+
+impl BudgetNotices {
+    pub(super) fn invalidate_cache(&mut self) {
+        self.cache = None;
+    }
 }
 
 pub(super) fn append_budget_notice(
@@ -790,18 +471,29 @@ pub(super) fn append_budget_notice(
             )),
         ),
     ]);
+    let Ok(note_len) = canonical_json_len(&note, 1, limits.max_context_bytes) else {
+        return;
+    };
+    let Ok(cache) = ensure_len_cache(history, notices) else {
+        return;
+    };
+    let sep = usize::from(cache.msg_count > 0);
+    let Some(new_len) = cache
+        .canonical_len
+        .checked_add(sep)
+        .and_then(|l| l.checked_add(note_len))
+        .filter(|&l| l <= limits.max_context_bytes)
+    else {
+        return;
+    };
     if let JsonValue::Array(items) = history {
         items.push(note);
-    }
-    if canonical_json_len(history, 0, limits.max_context_bytes).is_err() {
-        if let JsonValue::Array(items) = history {
-            items.pop();
-        }
-    } else if let JsonValue::Array(items) = history {
-        notices.indices.push(items.len() - 1);
+        let new_idx = items.len() - 1;
+        cache.msg_count = items.len();
+        cache.canonical_len = new_len;
+        notices.indices.push(new_idx);
     }
 }
 
 #[cfg(test)]
-#[path = "history_tests.rs"]
 mod tests;

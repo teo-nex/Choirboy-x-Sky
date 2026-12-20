@@ -32,6 +32,28 @@ impl Engine {
     }
 }
 
+/// A Windows Antigravity installation explicitly configured for built-in
+/// checks cannot execute external host commands. Never infer host otherwise.
+pub fn for_provider(
+    base: &Path,
+    requested: Option<&str>,
+    provider: &str,
+) -> Result<Engine, String> {
+    let installed = installed(base);
+    if cfg!(windows)
+        && provider == "antigravity"
+        && matches!(requested, None | Some("auto" | "host"))
+    {
+        if installed.as_deref() == Some("host") {
+            return Ok(Engine::Host);
+        }
+        if requested == Some("host") {
+            return Err("Configure built-in checks in a fresh installation first".into());
+        }
+    }
+    resolve(requested, installed.as_deref())
+}
+
 /// Resolves `--engine` (or `auto`) against the installed engine marker.
 pub fn resolve(requested: Option<&str>, installed: Option<&str>) -> Result<Engine, String> {
     let requested = requested.unwrap_or("auto");
@@ -127,6 +149,95 @@ pub fn installed(base: &Path) -> Option<String> {
         .map(str::to_string)
 }
 
+pub const PROJECT_PROFILES_DIR: &str = "runtime/projects";
+
+/// Relative path under `<base>` for a canonical project's bound OCI profile.
+pub fn project_profile_relpath(canonical_project: &Path) -> Result<String, String> {
+    let text = canonical_project
+        .to_str()
+        .ok_or("Non-Unicode project path")?;
+    Ok(format!(
+        "{PROJECT_PROFILES_DIR}/{}.json",
+        sky::sha256::hex(text.as_bytes())
+    ))
+}
+
+/// Absolute path under `<base>` for a canonical project's bound OCI profile.
+pub fn project_profile_path(base: &Path, canonical_project: &Path) -> Result<PathBuf, String> {
+    Ok(base.join(project_profile_relpath(canonical_project)?))
+}
+
+/// Resolves the OCI profile for `canonical_project`: uses the operator-bound
+/// per-project profile if present, otherwise falls back to `<base>/runtime/engine.json`.
+pub fn resolve_oci_profile(base: &Path, canonical_project: &Path) -> Result<PathBuf, String> {
+    let expected = canonical_project
+        .to_str()
+        .ok_or("Non-Unicode project path")?;
+    let bound = project_profile_path(base, canonical_project)?;
+    match bound.symlink_metadata() {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            Ok(base.join("runtime/engine.json"))
+        }
+        Err(err) => Err(format!("Cannot inspect project OCI profile: {err}")),
+        Ok(meta) if !meta.is_file() => Err("Invalid project OCI profile file type".into()),
+        Ok(_) => {
+            let text = sky::contract::read_control_file(&bound)?;
+            let doc = sky::json::parse_control(&text)
+                .map_err(|_| "Invalid project OCI profile".to_string())?;
+            let recorded = doc
+                .get("project")
+                .and_then(sky::json::JsonValue::as_str)
+                .ok_or("Project OCI profile is missing its canonical project path")?;
+            if recorded != expected {
+                return Err("Project OCI profile does not match canonical project path".into());
+            }
+            Ok(bound)
+        }
+    }
+}
+
+/// Reads `image_id` from an OCI profile JSON file, if present.
+pub fn profile_image_id(profile: &Path) -> Option<String> {
+    let text = sky::contract::read_control_file(profile).ok()?;
+    let value = sky::json::parse_control(&text).ok()?;
+    value
+        .get("image_id")
+        .and_then(sky::json::JsonValue::as_str)
+        .map(str::to_string)
+}
+
+/// Lists operator-bound `(project, image_id)` entries sorted by project path.
+pub fn project_bindings(base: &Path) -> Result<Vec<(String, String)>, String> {
+    let dir = base.join(PROJECT_PROFILES_DIR);
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(err.to_string()),
+    };
+    let mut rows = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let path = entry.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("json") {
+            continue;
+        }
+        let text = sky::contract::read_control_file(&path)?;
+        let doc = sky::json::parse_control(&text)
+            .map_err(|_| "Invalid project OCI profile".to_string())?;
+        let project = doc
+            .get("project")
+            .and_then(sky::json::JsonValue::as_str)
+            .ok_or("Project OCI profile is missing its canonical project path")?;
+        let image_id = doc
+            .get("image_id")
+            .and_then(sky::json::JsonValue::as_str)
+            .ok_or("Project OCI profile is missing image_id")?;
+        rows.push((project.to_string(), image_id.to_string()));
+    }
+    rows.sort();
+    Ok(rows)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -175,5 +286,87 @@ mod tests {
         } else {
             assert!(result.unwrap_err().contains("macOS"));
         }
+    }
+
+    #[test]
+    fn per_project_oci_profile_resolution_and_isolation() {
+        let temp = super::super::util::TempDir::new().unwrap();
+        let base = temp.path().join("sky-base");
+        let proj_a = temp.path().join("proj-a");
+        let proj_b = temp.path().join("proj-b");
+        let proj_c = temp.path().join("proj-c");
+        std::fs::create_dir_all(base.join(PROJECT_PROFILES_DIR)).unwrap();
+        std::fs::create_dir_all(&proj_a).unwrap();
+        std::fs::create_dir_all(&proj_b).unwrap();
+        std::fs::create_dir_all(&proj_c).unwrap();
+        let proj_a = proj_a.canonicalize().unwrap();
+        let proj_b = proj_b.canonicalize().unwrap();
+        let proj_c = proj_c.canonicalize().unwrap();
+
+        let default_img = "sha256:0000000000000000000000000000000000000000000000000000000000000000";
+        let img_a = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let img_b = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+        std::fs::write(
+            base.join("runtime/engine.json"),
+            format!(r#"{{"engine":"docker","image_id":"{default_img}"}}"#),
+        )
+        .unwrap();
+        let path_a = project_profile_path(&base, &proj_a).unwrap();
+        let path_b = project_profile_path(&base, &proj_b).unwrap();
+        std::fs::write(
+            &path_a,
+            format!(
+                r#"{{"engine":"docker","image_id":"{img_a}","project":{}}}"#,
+                sky::json::stringify(&sky::json::JsonValue::String(proj_a.display().to_string()))
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            &path_b,
+            format!(
+                r#"{{"engine":"docker","image_id":"{img_b}","project":{}}}"#,
+                sky::json::stringify(&sky::json::JsonValue::String(proj_b.display().to_string()))
+            ),
+        )
+        .unwrap();
+
+        // Bound projects resolve to their own profiles without overwriting each other.
+        let resolved_a = resolve_oci_profile(&base, &proj_a).unwrap();
+        let resolved_b = resolve_oci_profile(&base, &proj_b).unwrap();
+        assert_eq!(resolved_a, path_a);
+        assert_eq!(resolved_b, path_b);
+        assert_eq!(profile_image_id(&resolved_a).as_deref(), Some(img_a));
+        assert_eq!(profile_image_id(&resolved_b).as_deref(), Some(img_b));
+
+        // Unregistered project falls back to default runtime/engine.json.
+        let resolved_c = resolve_oci_profile(&base, &proj_c).unwrap();
+        assert_eq!(resolved_c, base.join("runtime/engine.json"));
+        assert_eq!(profile_image_id(&resolved_c).as_deref(), Some(default_img));
+
+        // Bindings list returns both registered projects sorted.
+        let bindings = project_bindings(&base).unwrap();
+        assert_eq!(bindings.len(), 2);
+        assert_eq!(
+            bindings,
+            vec![
+                (proj_a.to_str().unwrap().to_string(), img_a.to_string()),
+                (proj_b.to_str().unwrap().to_string(), img_b.to_string()),
+            ]
+        );
+
+        // Tampered or mismatched project field fails closed.
+        std::fs::write(
+            &path_a,
+            format!(
+                r#"{{"engine":"docker","image_id":"{img_a}","project":{}}}"#,
+                sky::json::stringify(&sky::json::JsonValue::String(proj_b.display().to_string()))
+            ),
+        )
+        .unwrap();
+        assert!(resolve_oci_profile(&base, &proj_a).is_err());
+        let invalid = project_profile_path(&base, &proj_c).unwrap();
+        std::fs::create_dir(&invalid).unwrap();
+        assert!(resolve_oci_profile(&base, &proj_c).is_err());
     }
 }

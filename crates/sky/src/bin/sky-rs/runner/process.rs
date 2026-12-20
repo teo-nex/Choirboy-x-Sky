@@ -32,6 +32,10 @@ impl Run<'_> {
         let mut request = contract::request_with_context(task_text, max_context_bytes);
         if opts.one("workspace-report").is_some() {
             util::set_field(&mut request, "require_report", JsonValue::Bool(true));
+        } else if opts.one("mcp-input-policy").is_some()
+            && opts.one("parent-feedback-control").is_none()
+        {
+            util::set_field(&mut request, "require_submission", JsonValue::Bool(true));
         }
         if let Some(control) = opts.one("parent-feedback-control") {
             if !cfg!(feature = "study-parent-feedback") {
@@ -58,7 +62,7 @@ impl Run<'_> {
 
         Ok(())
     }
-    pub(super) fn launch(&self, route: Route) -> Result<WorkerExit, String> {
+    pub(super) fn launch(&self, route: Route, patch: Option<&str>) -> Result<WorkerExit, String> {
         self.write_request()?;
         let Self {
             run,
@@ -66,10 +70,10 @@ impl Run<'_> {
             cancel_path,
             ..
         } = self;
-        let Plan { base, config, .. } = &self.plan;
-        let engine = self.plan.engine;
+        let config = &self.plan.config;
         let run_deadline = self.deadline();
         let (worker_config, bridge) = match route {
+            Route::Antigravity => (config.clone(), None),
             Route::Relay => {
                 let bridge = crate::provider::Bridge::relay(run.join("relay"), &config.model)?;
                 let mut worker = config.clone();
@@ -77,7 +81,7 @@ impl Run<'_> {
                 worker.api_key_env = "SKY_WORKER_ROUTE_TOKEN".into();
                 (worker, Some(bridge))
             }
-            Route::Provider(worker, bridge) => (worker, bridge),
+            Route::Provider(worker, bridge) => (*worker, bridge),
         };
         util::write_new_unsynced(
             &run.join("config.json"),
@@ -94,10 +98,9 @@ impl Run<'_> {
         spawn_worker(
             run,
             trace,
-            &config.api_key_env,
+            &self.plan,
             bridge.as_ref(),
-            engine,
-            base,
+            patch,
             cancel_path.as_deref(),
             run_deadline,
         )
@@ -139,13 +142,15 @@ pub(super) fn configured_python(base: &Path) -> Result<Option<PathBuf>, String> 
 fn spawn_worker(
     run: &Path,
     events: &Path,
-    key_env: &str,
+    plan: &Plan,
     bridge: Option<&crate::provider::Bridge>,
-    engine: Engine,
-    base: &Path,
+    patch: Option<&str>,
     external_cancel: Option<&Path>,
     deadline: Instant,
 ) -> Result<WorkerExit, String> {
+    let key_env = plan.config.api_key_env.as_str();
+    let engine = plan.engine;
+    let base = &plan.base;
     if Instant::now() >= deadline {
         return Ok(WorkerExit::TimedOut);
     }
@@ -199,6 +204,8 @@ fn spawn_worker(
     command.env("SKY_RUN_EVENTS", events);
     if let Some(bridge) = bridge {
         command.env("SKY_WORKER_ROUTE_TOKEN", &bridge.token);
+    } else if let Some(digest) = patch {
+        command.arg("--import-sha256").arg(digest);
     } else {
         return Err("Missing isolated worker route".into());
     }
@@ -209,7 +216,7 @@ fn spawn_worker(
         command.env("SKY_HOST_CHECKS", "1");
     }
     if matches!(engine, Engine::Docker | Engine::Podman) {
-        command.env("SKY_STANDALONE_OCI", base.join("runtime/engine.json"));
+        command.env("SKY_STANDALONE_OCI", &plan.oci_profile);
     }
     if matches!(engine, Engine::NativeMacos | Engine::Host)
         && let Some(python) = configured_python(base)?

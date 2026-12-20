@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use sky::native_fs::{FileSnapshot, Root};
 
@@ -46,7 +46,27 @@ pub struct Selection {
     build: Vec<String>,
 }
 
+type SourceFingerprint = (String, u32, u64, u64);
+
 impl Selection {
+    pub(super) fn source_text(&self, name: &str) -> Result<&str, String> {
+        let file = self.files.get(name).ok_or("Missing source file")?;
+        std::str::from_utf8(&file.bytes).map_err(|_| "Expected UTF-8 source".into())
+    }
+
+    pub(super) fn unique_match(&self, names: &[String], literal: &str) -> Result<String, String> {
+        let mut target = None;
+        for name in names {
+            let text = self.source_text(name)?;
+            if text.contains(literal) && target.replace(name).is_some() {
+                return Err("Multiple files match edit_contains; use a more specific literal or exact paths".into());
+            }
+        }
+        target
+            .cloned()
+            .ok_or_else(|| "No file matches edit_contains; pass exact paths".into())
+    }
+
     pub fn verify_source(&self, project: &Path, root: &Root) -> Result<(), String> {
         if let Some(reason) = self.source_change(project, root, &[])? {
             return Err(format!("{reason}; refusing apply"));
@@ -122,7 +142,7 @@ impl Selection {
         writable: &[String],
         creates: &[String],
         candidates: &BTreeMap<String, FileSnapshot>,
-    ) -> Result<BTreeMap<String, (String, u32, u64, u64)>, String> {
+    ) -> Result<BTreeMap<String, SourceFingerprint>, String> {
         let created: Vec<_> = creates
             .iter()
             .filter(|name| candidates.contains_key(*name))
@@ -179,7 +199,9 @@ impl Selection {
             let current = root
                 .read(name, MAX_FILE as usize)?
                 .ok_or_else(|| format!("Created file disappeared during apply: {name}"))?;
-            if current.sha256 != candidate.sha256 || current.mode != 0o644 {
+            if current.sha256 != candidate.sha256
+                || current.mode != sky::candidate_delivery::NEW_OUTPUT_MODE
+            {
                 return Err(format!(
                     "Created file changed during apply; refusing success: {name}"
                 ));
@@ -454,21 +476,20 @@ pub fn validate_scope(
         writes.insert(path.clone());
     }
     let mut creates = BTreeSet::new();
-    let mut occupied: BTreeSet<String> = selection
-        .files
-        .keys()
-        .map(|name| launcher_security_name_fold(name))
-        .collect();
-    let input_dirs: BTreeSet<PathBuf> = if scoped {
-        selection
-            .files
-            .keys()
-            .flat_map(|name| Path::new(name).ancestors().skip(1))
-            .map(|dir| project.join(dir))
-            .collect()
-    } else {
-        BTreeSet::new()
-    };
+    let mut occupied = BTreeSet::new();
+    let mut input_dirs = BTreeSet::new();
+    if !creates_in.is_empty() {
+        occupied.extend(
+            selection
+                .files
+                .keys()
+                .map(|name| launcher_security_name_fold(name)),
+        );
+        if scoped {
+            input_dirs =
+                sky::candidate_delivery::input_directories(project, selection.files.keys());
+        }
+    }
     for path in creates_in {
         if !creates.insert(path.clone()) {
             continue;
@@ -543,6 +564,17 @@ mod tests {
             validate_scope(project, &selection, &[], &[name.into()], true).unwrap();
         }
         assert!(validate_scope(project, &selection, &[], &["other/out.txt".into()], true).is_err());
+    }
+
+    #[test]
+    fn edit_only_scope_still_requires_selected_writes() {
+        let temp = super::super::util::TempDir::new().unwrap();
+        fs::write(temp.path().join("input.txt"), b"input").unwrap();
+        let selection = select(temp.path(), Some(&["input.txt".into()])).unwrap();
+        assert!(validate_scope(temp.path(), &selection, &["input.txt".into()], &[], true).is_ok());
+        assert!(
+            validate_scope(temp.path(), &selection, &["missing.txt".into()], &[], true).is_err()
+        );
     }
 
     #[test]

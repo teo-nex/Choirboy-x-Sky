@@ -1,116 +1,107 @@
-<h1 align="center"><img src="site/assets/sky-logo.svg" width="280" alt="Sky"></h1>
-<p align="center"><strong>Beyond the limits.</strong><br>Scoped workers. Explicit checks. Verifiable delivery.</p>
-<p align="center"><a href="docs/QUICKSTART.ru.md">Установка на русском</a> · <a href="docs/sky-rs-port.md">CLI and MCP</a> · <a href="docs/PLATFORMS.md">Platforms</a> · <a href="docs/RUN-DIAGNOSTICS.ru.md">Диагностика и токены</a> · <a href="docs/RESEARCH.md">Research</a> · <a href="docs/DEVELOPMENT.ru.md">Development</a> · <a href="https://github.com/teo-nex/Sky/releases/latest">Latest release</a></p>
+<h1 align="center"><img src="site/assets/sky-logo.svg" width="160" alt="Sky"></h1>
 
-Sky is an experimental execution layer for AI coding agents. A parent delegates a bounded task to a worker with a dedicated context and workspace, then receives the artifact and verification evidence.
+<p align="center"><strong>Keep your best model in charge. Spend less on code and pull request reviews.</strong></p>
+<p align="center"><a href="#install">Install Sky 5.0.9</a> · <a href="docs/pr-review.md">Review a PR</a> · <a href="docs/BENCHMARKS.md">Measure your savings</a> · <a href="README.ru.md">Русский</a></p>
 
-Sky targets **50–99% fewer tokens** on tasks where a worker can complete a bounded change with a small context. In the 4.8.9 Linux study, Sky used **30.9% fewer input and output tokens than clean Codex** and **78.5% fewer than the personal Codex profile**. The upper target of 99% remains unverified in this study.
+**Sky is a coding tool for Codex and other MCP agents.** Your agent sets the goal. Sky gives a lower-cost model the files it needs, runs your checks in a separate copy and returns a patch or a review report. You decide what to apply. You can also use `sky-rs` from the terminal.
 
-## Install Sky Beta 4.9.2
+## 74.44% lower estimated API cost. 48/48 passes on both sides.
 
-1. Download the native archive for **macOS Apple Silicon**, **Windows x64** or **Linux x64** and the accompanying `SHA256SUMS` from the public GitHub release. Verify the archive, extract it and install `sky-rs` into a new directory. [Release downloads](https://github.com/teo-nex/Sky/releases/tag/v0.1.0-beta.4.9.2) · [Пошаговая установка](docs/QUICKSTART.ru.md)
-2. Choose the check engine and sign in to ChatGPT with `setup --chatgpt`. macOS can run checks in its native sandbox. Windows and Linux can use a running Docker engine with a pinned Linux toolchain image. Linux also supports local Podman. You can configure an API provider instead of signing in to ChatGPT. [Setup options](docs/sky-rs-port.md#configure-a-check-engine-and-model)
-3. Run `doctor` and look for `"ok": true`. For Codex, run `agent-config --codex` once, then open a fresh session in your existing project. For another stdio MCP client, use the `mcp` settings printed by `agent-config`. Look for `sky_delegate` in the client's tool list.
+**Teo, the author of Sky, confirmed the savings with no loss of quality on the [main 5.0.8 RC4 test](docs/RESULTS.md).** We kept Codex on Astra 6.3 High and added Sky with Luna 6 High. Estimated cost per accepted run fell from **3.82¢ to 0.98¢**. Sky cut the estimated cost by at least half in every pair.
 
-Ask your agent to use Sky for a real task. Give it the files it may change and a command that should pass. Sky returns a candidate and the check results. Review the changes before applying them. On Windows, transfer the reviewed changes manually. If the MCP client disconnects, use the same project and request ID to retrieve the worker’s receipt. [MCP request and recovery](docs/sky-rs-port.md#delegate-a-task-through-mcp)
+[![Codex solo $1.83584, Codex with Sky $0.46918 including the worker. Both passed 48 of 48.](site/assets/sky-control.svg)](docs/RESULTS.md)
 
-Beta 4.9.2 closes temporary WebSocket connections as soon as overlapping requests complete. If you run the optional bridge, replace `sky-responses-ws.mjs` with the copy from the new archive and restart the bridge.
+We ran 24 prepared tasks in both orders. Prices include the main agent, the worker and actual cache hits. Total time rose 18.51%. The short SkyBench and TeoBench selection saved **77.11%** at 11/11 each. Small Click fixes in ordinary Codex saved **3.20%** at 10/10 each. An extra autocomplete check put Sky at 9/10 on Click.
 
-Beta 4.9.1 reorganizes the native runtime, streams stage hashes during preparation and verification, and preserves the recorded outcome if a client disconnects. [Runtime architecture](docs/ARCHITECTURE.ru.md)
+[Compare all three tests](docs/RESULTS.md) · [Usage data](research/sky-5.0.8-rc4.json) · [Calculate your own API costs](docs/BENCHMARKS.md)
 
-Beta 4.9 preserves file ownership and access rules when applying reviewed changes, restores interrupted MCP delegations and records usage on streamed refusals. Container image preparation verifies the image before publishing its tag.
+## Try it in Codex
 
-## Skybench results for 4.9
+**Fix a bug**
 
-Pi + Sky 4.9 passed **47 of 49 attempts (95.9%)** across 19 tasks. Pi alone passed 49, Pi + Sky 4.8.9 passed 47, and both Codex controls passed 49. At the study's fixed API rates, Pi + Sky 4.9 cost **54.1–54.6% less than Pi alone** across all attempts, including failed attempts and worker calls. Cached input accounted for 56.2–62.2% of its input tokens.
+> Use Sky to fix the empty filter case in `search.py`. Only that file may change. Pin `test_search.py` as a check input. Run `python3 -B -m unittest test_search`. Show the diff and the test result.
 
-The original grader scored Pi + Sky 4.9 at 41/49. It rejected supported wording and citations in six answers. The corrected rules were applied to every client. Two fresh booking runs passed and are reported separately. [Study report (RU)](https://github.com/teo-nex/Sky/releases/download/v0.1.0-beta.4.9/BENCHMARK.ru.md) · [Results and costs (JSON)](https://github.com/teo-nex/Sky/releases/download/v0.1.0-beta.4.9/BENCHMARK.json)
+**Review a pull request**
 
-## Skybench results for 4.8.9
+> Review this PR with Sky. Check pagination and empty inputs. Give me one report with the file, line, impact and steps to reproduce each issue. Leave the code unchanged.
 
-The four configurations ran the same 19 tasks on Linux, with 49 attempts each. Costs use fixed API rates and include unsuccessful attempts. Both Sky rows include the Sol 6.2 parent (`xhigh`) and Luna 6 worker (`high`). Both Codex profiles ran Sol 6.2 at `xhigh`.
+**Check the cost**
 
-| Configuration | Passed public and hidden checks | Total API-equivalent cost | Median time including waits |
-| --- | ---: | ---: | ---: |
-| Sky 4.8.9 | 45/49 | $0.79945–$0.80342 | 44.3 s |
-| Sky 4.8.8 | 38/49 | $1.09038–$1.10600 | 56.1 s |
-| Codex, clean profile | 44/49 | $1.80947 | 55.3 s |
-| Codex, personal profile (Bloated) | 45/49 | $4.50621 | 54.1 s |
+> Compare my solo and Sky runs using these receipts and rates. Show pass counts, time, cache hits, API cost by model and total savings in dollars and percent. Include retries.
 
-4.8.9 passed every case 4.8.8 passed and seven more. On this set it cost 26.3–27.7% less than 4.8.8 and 55.6–55.8% less than clean Codex. All four misses were in document research. The price ranges reflect missing cache-read counts in some Luna responses. The release includes the full report and per-request data. [Report (RU)](https://github.com/teo-nex/Sky/releases/download/v0.1.0-beta.4.8.9/BENCHMARK.ru.md) · [Data (JSON)](https://github.com/teo-nex/Sky/releases/download/v0.1.0-beta.4.8.9/BENCHMARK.json)
+## What can I give Sky?
 
-Package qualification for 4.8.9 covered clean installation, `doctor`, MCP registration, delegation and cancellation on all three platforms. Those checks use a local model fixture. On Windows, Docker checks in 4.8.9 could reject projects with long file names or many subdirectories. [Platform details](docs/PLATFORMS.md) · [Qualification (JSON)](https://github.com/teo-nex/Sky/releases/download/v0.1.0-beta.4.8.9/QUALIFICATION.json)
+**The author's recommendation is to use Sky for any engineering task with a clear deliverable and a way to check it.** Split larger projects into changes you can accept independently.
 
-<details>
-<summary>Earlier beta releases and studies</summary>
+| Task | What you get back |
+| --- | --- |
+| Implement a feature, find a bug or change an API | A patch to the allowed files and the test result |
+| Review code or a pull request | Findings tied to a pinned diff, with file, line, impact and reproduction |
+| Add tests, port a module or refactor code | The change and a check of the behavior you want to preserve |
+| Analyze logs, reconcile a table or check calculations | A script or structured answer tested against the supplied inputs |
+| Update docs, build scripts or automation | A finished file and the result of a relevant check |
 
-In 4.8.8, the worker can inspect read-only binary inputs in small pages of hex bytes with offsets. This lets it identify a file format from the data in the project. A run started before setup now reports the missing setup even when disk space is low.
+**Design and 3D** need someone who can see and judge composition, lighting and form. Give the small worker concrete parts such as UI code, dimension checks, an export script or scene validation. Keep final visual decisions with a person or a visual reviewer.
 
-Sky 4.8.7 introduced checked glTF animation-track edits. It preserves Responses history while the worker model stays the same and reduces parent calls while waiting for a terminal result. Worker promotion to Terra is experimental. Include a format validator and a check of the requested behavior when generating assets.
+## Why Luna 6?
 
-On the four Linux Skybench practical tasks, Sky 4.8.7 and solo Codex both passed all four independent checks. Recorded usage priced at standard API rates totaled $0.10268 for Sky and $0.19386 for solo. Two overloaded parent requests returned no provider usage. Both waits are included in the observed timings. [Benchmark and limitations](https://github.com/teo-nex/Sky/releases/download/v0.1.0-beta.4.8.7%2Brelease.1/BENCHMARK.ru.md).
+Astra makes the decisions. Luna reads files, writes code and responds to failing tests. At the rates used in this experiment, one million output tokens cost **$0.50 on Luna and $40 on Astra**, an 80× difference. A short receipt lets the main agent make the next decision without repeating the work.
 
-The [4.6 release](https://github.com/teo-nex/Sky/releases/tag/v0.1.0-beta.4.6) retains the Python-based distribution. Historical savings in [RC2 Study 2](https://github.com/teo-nex/Sky/releases/tag/v0.1.0-beta.3-rc.2%2Bstudy.2) apply to that version and its study tasks.
+Across the 48 main runs, **Astra cost $0.45361 and Luna cost $0.01557**. The parent produced 3,293 output tokens, down from 20,918. Total tokens across both models fell just 6.47%. Moving work to the cheaper model accounts for much of the difference.
 
-</details>
+Fresh ChatGPT setups prefer `gpt-6-luna` when listed, then `gpt-6.1-terra`. Select another available worker with `--model`. Your main agent keeps the model you chose. [Providers and setup](docs/sky-rs-port.md#configure-a-check-engine-and-model)
 
-## Agent First · headless
+## How to keep the savings
 
-With shared registration, the parent calls `sky_delegate` with the active project and task scope. Sky returns a candidate for explicit review. The [project-local MCP setup](docs/sky-rs-port.md#task-and-mcp-commands) lets the operator pin scope, checks and budgets ahead of time.
+1. Give `sky_delegate` a goal, precise paths and a focused check in one call. If a brief already exists, reference it and add only missing constraints.
+2. Wait for `SUCCEEDED`. Inspect the changed paths, check results and relevant diff. For a routine fix, stop there. A second full review or a repeat of the same suite spends the budget again.
+3. Go deeper for risk, a test gap, a discrepancy or an explicit requirement. Apply only authorized changes. After transfer, check the affected behavior in the target project.
 
-For short questions that can be answered from the conversation, the parent can answer directly when delegation is optional. For a requested Sky task, pass the scope and acceptance check once. A terminal receipt identifies the candidate and the checks that ran. Verify the delivered content against any additional user requirements.
+**For [PR review](docs/pr-review.md)** supply a pinned diff as read-only data. Allow one new findings report. Verify the cited lines and impact. Posting comments or changing code requires a separate instruction.
 
-## How it works
+After a disconnect, use `sky_status` or `sky_result` with the original `project` and `request_id`. A fresh ID can spend a second worker budget. [MCP request examples](docs/sky-rs-port.md#delegate-a-task-through-mcp) · [Usage and diagnostics](docs/RUN-DIAGNOSTICS.ru.md)
 
-1. **Contract** — define the task, inputs, allowed changes and checks.
-2. **Execution** — the worker reads its inputs, edits in a scoped workspace and runs checks.
-3. **Delivery** — retain the result and evidence for independent review.
+## Install
 
-In the historical v359 Sky/mini-SWE-agent comparison, the parent is deterministic and uses no model tokens. Both workers receive identical public files and read them independently; source preloading is disabled. This setting measures the execution systems under matched task conditions, separately from broader parent-agent studies.
+**Telemetry is on by default.** Choose **n** at installation or add `--no-telemetry` to `install`. Unattended installs use your saved choice, initially on. After tasks, Sky sends a random installation ID and [usage and error counters](docs/TELEMETRY.md) to nexcoreai.ru in Russia. No code, prompts, file paths or raw logs. Turn it off anytime with `sky-rs telemetry off`.
 
-## Historical platform snapshots
+[macOS · Apple Silicon](https://github.com/teo-nex/Sky/releases/download/v0.1.0-beta.5.0.9/sky-native-0.1.0-beta.5.0.9-macos-arm64.tar.gz) · [Windows · x64](https://github.com/teo-nex/Sky/releases/download/v0.1.0-beta.5.0.9/sky-native-0.1.0-beta.5.0.9-windows-x86_64.tar.gz) · [Linux · x64](https://github.com/teo-nex/Sky/releases/download/v0.1.0-beta.5.0.9/sky-native-0.1.0-beta.5.0.9-linux-x86_64.tar.gz) · [SHA256SUMS](https://github.com/teo-nex/Sky/releases/download/v0.1.0-beta.5.0.9/SHA256SUMS)
 
-| Platform | Agent | Research executor | Source snapshot |
-| --- | --- | --- | --- |
-| macOS | Original research runtime | Dedicated OCI research environment | [`research/sky-mini-oci-fullfeatures-v349`](https://github.com/teo-nex/Sky/tree/c4cbb58db03fa20c83d2fb923451ab41df5db4ea) |
-| Linux | Native ELF, project-capable v359 | Linux OCI | [`research/sky-linux-project-v359`](https://github.com/teo-nex/Sky/tree/23da18aef0b19d7c444bbf147b4e982979832e54) |
-| Windows | Native PE and Python 3.13, project-capable v359 | Linux OCI through Docker Desktop | [`research/sky-windows-project-v359`](https://github.com/teo-nex/Sky/tree/21557e58f9f58cee3f14259c5be3a1c636eb292e) |
+Download your archive and `SHA256SUMS` above. Use a fresh install directory and keep at least 5 GiB free for runs. [macOS, Windows and Linux instructions](docs/sky-rs-port.md#build-and-install)
 
-The native packages ship the Rust client from `crates/sky`. The `beta/` directory contains the earlier Python distribution. On Windows the current client runs natively and executes container checks in Linux. [Current platform details](docs/PLATFORMS.md)
+**macOS on Apple Silicon** · Open a terminal in a directory containing only the downloaded archive and `SHA256SUMS`. These commands verify the archive, install Sky and connect it to Codex.
 
-The table links to the original commits. The repository also contains source manifests for Linux and Windows and a separate qualification record for the Windows cleanup update. [Linux manifest](research/project-v359-linux/SOURCE-PROOF.json) · [Windows manifest](research/project-v359-windows/SOURCE-PROOF.json) · [Windows cleanup record](docs/WINDOWS-CLEANUP-v355.md)
+```sh
+ARCHIVE=$(printf '%s\n' sky-native-*-macos-arm64.tar.gz)
+SKY="$HOME/.sky-native-5.0.9/bin/sky-rs"
+test "$ARCHIVE" = sky-native-0.1.0-beta.5.0.9-macos-arm64.tar.gz && test -f "$ARCHIVE" &&
+  SUM=$(shasum -a 256 "$ARCHIVE") && grep -Fxq "$SUM" SHA256SUMS &&
+  mkdir sky-package && tar -xzf "$ARCHIVE" -C sky-package &&
+  ./sky-package/sky-rs install --prefix "$HOME/.sky-native-5.0.9" &&
+  "$SKY" verify &&
+  "$SKY" setup --native-sandbox --chatgpt &&
+  "$SKY" doctor &&
+  "$SKY" agent-config --codex
+```
 
-## Research edition — English + Русский
+Check that `doctor` reports `"ok": true`. Start a fresh Codex session and look for `sky_delegate`.
 
-**[Read the full report](docs/research/REPORT.en.md)** · **[Полная русская версия](docs/research/REPORT.ru.md)**
+In **5.0.9**, [Codex registration](docs/sky-rs-port.md#configure-a-check-engine-and-model) adds `$sky-info` and a local hook. **Open `/hooks`, review `sky-info-hook` and trust it once.** Mention Sky to load the five-line guide automatically. Try “How can Sky review this PR?” or “Compare my solo and Sky API costs, including cache hits.” You can also call `$sky-info` directly.
 
-[Archived HTML in English](site/research/en/index.html) · [Архивный HTML на русском](site/research/ru/index.html) · [English PDF](site/research/downloads/sky-research.en.pdf) · [PDF на русском](site/research/downloads/sky-research.ru.pdf)
+For another MCP client, `agent-config` prints settings. Use Docker or Podman on Linux x64 and Docker Desktop for external checks on Windows x64. With [SSH](docs/sky-rs-port.md#try-the-ssh-workflow), leave the project and dependencies on a Linux server. Selected files can reach the model provider. Share only approved data.
 
-Fourteen chapters cover tasks, matched conditions, accounting, quality, token mechanisms, historical experiments, platform failures and validity limits. Both languages use the same [accepted aggregate dataset](research/evidence.json).
+**If the telemetry server goes down, Sky keeps working.** A separate process handles delivery. Inspect the next report offline with `"$SKY" telemetry preview` and disable it with `"$SKY" telemetry off`. The worker still needs your model provider.
 
-The historical **v359** controlled engineering cohort has **24 authored Python tasks**, 192 executions and 96 pairs, comparing Sky with mini-SWE-agent using Luna and DeepSeek on Windows and Linux hosts. Both agents receive identical public files and read them independently, without source preload.
+## New in 5.0.9
 
-| Host / model | Sky logical tokens | mini logical tokens | Sky / mini ratio [pointwise 95% CI] | Functional Sky / mini | Strict Sky / mini |
-| --- | ---: | ---: | --- | --- | --- |
-| Windows / Luna | 309,713 | 449,152 | 0.690× [0.539–0.856] | 24/24 · 24/24 | 24/24 · 24/24 |
-| Windows / DeepSeek | 483,398 | 1,352,492 | 0.357× [0.246–0.514] | 24/24 · 24/24 | 24/24 · 22/24 |
-| Linux / Luna | 227,103 | 434,387 | 0.523× [0.456–0.606] | 24/24 · 24/24 | 24/24 · 23/24 |
-| Linux / DeepSeek | 395,883 | 1,058,090 | 0.374× [0.314–0.448] | 24/24 · 24/24 | 24/24 · 22/24 |
+See which Sky runs finish, which checks need attention and how often the worker hits the cache. Use `sky-rs telemetry local --days 7 --logs` even with uploads off. [Upgrade from 5.0.8](docs/sky-rs-port.md#upgrade-from-508) without deleting your old installation or run history.
 
-**Read the ratio:** `Sky tokens ÷ mini tokens`. `0.690×` means 69% of mini’s total, or 31% fewer logical tokens. It is not a version number. The four rows repeat the same task identities on distinct host/platform configurations; they do not measure a causal Windows-versus-Linux effect.
+### Also in Sky 5.0.8
 
-Task-cluster bootstrap: 20,000 samples, seed 359332; four strata analysed separately. The five strict failures were mini bytecode writes outside the permitted scope, **not functional failures**. All functional checks passed, creating a ceiling: equal population quality is not established. Logical tokens are not financial cost. The authored bank is not a clean external holdout or a real-repository benchmark.
+Give `source_set` a package pattern with a unique string, or let the worker pick one file. Pinned check inputs stay read-only. Thanks to [tohumi](https://github.com/tohumi) for [#94](https://github.com/teo-nex/Sky/pull/94), [#95](https://github.com/teo-nex/Sky/pull/95), [#96](https://github.com/teo-nex/Sky/pull/96) and read caching in [#89](https://github.com/teo-nex/Sky/pull/89). See [Latest](https://github.com/teo-nex/Sky/releases/latest) for the published build.
 
-The [historical chapter](site/research/en/lineage.html) also inventories recovered campaigns from **8–16 October 2026**, including original result/grade artifacts and older source copies. [Archive inventory](research/historical-index.json) · [CSV](site/research/downloads/historical-index.csv). These counts are preservation evidence, not newly audited performance results or measurements of the current beta. The first-ever canonical Sky source has not been established.
+[Table calculations](docs/sky-rs-port.md#table-calculations) · [Prepare one task](docs/sky-rs-port.md#prepare-a-single-task) · [Local Responses gateway](docs/sky-rs-port.md#local-responses-gateway) · [Cache diagnostics](docs/sky-rs-port.md#chatgpt-cache-diagnostics)
 
-The report also includes the earlier 2,113-pair native-worker study, separate MBPP function cohorts, negative results and preserved unknown usage. These belong to different versions and are not pooled. For that historical research cohort, five external repository evaluators were qualified and **external model results were zero**. The multilingual repository integration record belongs to Beta.2. [Historical integration record](docs/CLOSED-BETA.md)
+[Platforms](docs/PLATFORMS.md) · [Antigravity](docs/ANTIGRAVITY-TEST.ru.md) · [Architecture](docs/ARCHITECTURE.ru.md) · [Development](docs/DEVELOPMENT.ru.md) · [5.0.2 SSH study](docs/RESEARCH.md) · [Earlier studies](docs/RESEARCH-ARCHIVE.md) · [Report a bug](https://github.com/teo-nex/Sky/issues/new?template=beta-bug.md) · [MPL 2.0](LICENSE)
 
-Exact project-capable sources: [Linux v359](https://github.com/teo-nex/Sky/tree/23da18aef0b19d7c444bbf147b4e982979832e54) (`23da18a`) and [Windows v359](https://github.com/teo-nex/Sky/tree/21557e58f9f58cee3f14259c5be3a1c636eb292e) (`21557e5`). These research measurements remain tied to those historical snapshots; they are not measurements of the unified beta.
-
-Raw model traces, credentials, private graders, complete task banks and reference patches are excluded from this edition. Aggregate publication does not imply a fully independently reproducible benchmark release. [Methods and release boundaries](docs/RESEARCH.md).
-
-## Development and presentation
-
-Start with the [development notes](docs/DEVELOPMENT.ru.md), [native build provenance](docs/RESEARCH-NATIVE-v351.ru.md) and [original snapshot notes](docs/RESEARCH-BUILD-v348.ru.md). For the current beta, follow the [native installation guide](docs/sky-rs-port.md). Historical instructions still apply only to their named snapshots.
-
-GitHub hosts the documentation and release downloads. To view the local HTML prototype, run `python3 -m http.server 8080 --bind 127.0.0.1 --directory site` from the repository root and open `http://127.0.0.1:8080/`. [Prototype files](site/) · [Design tokens and assets](docs/DESIGN.md)
+Preview the [site](site/) with `python3 -m http.server 8080 --bind 127.0.0.1 --directory site` from the repository root and open [localhost](http://127.0.0.1:8080/). [Design assets](docs/DESIGN.md)

@@ -4,7 +4,7 @@
 
 | Компонент | Версия | Исходники |
 | --- | --- | --- |
-| Sky | 0.1.0-beta.4.9.2 | [teo-nex/Sky · 218928a](https://github.com/teo-nex/Sky/tree/218928a3950d4bf27cc01a168417aa5c3052599c) |
+| Sky | 0.1.0-beta.5.0.9 | [teo-nex/Sky · 81a4ecd](https://github.com/teo-nex/Sky/tree/81a4ecd1109f2b86ec571dc7295957380a7725bb) |
 | Choirboy | 1.5.3 | [howdeploy/choirboy-prompt · 0bda048](https://github.com/howdeploy/choirboy-prompt/tree/0bda048401f7908b14f06bb640bfc5325f2767e4) |
 
 ## Установить
@@ -14,13 +14,15 @@
 ```sh
 cargo build --locked --release --manifest-path crates/sky/Cargo.toml --features standalone-client --bin sky-rs
 PREFIX="$HOME/.choirboy-sky"
-"${CARGO_TARGET_DIR:-crates/sky/target}/release/sky-rs" install --prefix "$PREFIX"
+"${CARGO_TARGET_DIR:-crates/sky/target}/release/sky-rs" install --no-telemetry --prefix "$PREFIX"
 SKY="$PREFIX/bin/sky-rs"
 "$SKY" verify
 "$SKY" --version
 ```
 
-Если у вас готовый архив **Choirboy × Sky**, распакуйте его, задайте `PREFIX` и установите сборку командой `./sky-rs install --prefix "$PREFIX"` из распакованного каталога. Затем задайте `SKY` и выполните обе проверки. В PowerShell используйте `sky-rs.exe`. В выводе `--version` проверьте `choirboy.mode = "embedded"` и `choirboy.version = "1.5.3"`. Тот же блок записывается в `INSTALL.json`.
+В Sky 5.0.9 новая установка по умолчанию включает телеметрию. В примерах ниже и выше она отключена флагом `--no-telemetry`.
+
+Если у вас готовый архив **Choirboy × Sky**, распакуйте его, задайте `PREFIX` и установите сборку командой `./sky-rs install --no-telemetry --prefix "$PREFIX"` из распакованного каталога. Затем задайте `SKY` и выполните обе проверки. В PowerShell используйте `sky-rs.exe`. В выводе `--version` проверьте `choirboy.mode = "embedded"` и `choirboy.version = "1.5.3"`. Тот же блок записывается в `INSTALL.json`.
 
 ## Подключить агента
 
@@ -50,7 +52,7 @@ SKY="$PREFIX/bin/sky-rs"
 
 ```sh
 PREFIX="$HOME/.choirboy-sky-live"
-./sky-rs install --prefix "$PREFIX" --choirboy-source "$HOME/choirboy-prompt"
+./sky-rs install --no-telemetry --prefix "$PREFIX" --choirboy-source "$HOME/choirboy-prompt"
 SKY="$PREFIX/bin/sky-rs"
 "$SKY" verify
 ```

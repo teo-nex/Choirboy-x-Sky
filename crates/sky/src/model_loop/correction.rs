@@ -12,6 +12,7 @@ pub(super) struct Corrections {
     incomplete: usize,
     report_requests: Option<u8>,
     pub(super) readonly_turn: Option<usize>,
+    pub(super) reviewed_evidence: bool,
 }
 
 impl Corrections {
@@ -37,6 +38,7 @@ impl Session<'_> {
         }
         self.messages =
             append_rejected_json(&self.messages, record, self.limits.max_context_bytes)?;
+        self.notice.invalidate_cache();
         self.corrections.json += 1;
         Ok(Next::Retry)
     }
@@ -45,6 +47,7 @@ impl Session<'_> {
         let (reminder, limit) = match self.submission {
             Submission::Optional => return Ok(Next::Complete),
             Submission::Parent(_) => (PARENT_REMINDER, 2),
+            Submission::Delegation => (DELEGATION_REMINDER, 1),
             Submission::WorkspaceReport => (REPORT_REMINDER, 1),
         };
         if self.corrections.incomplete >= limit {
@@ -57,6 +60,7 @@ impl Session<'_> {
             self.limits.max_context_bytes,
             reminder,
         )?;
+        self.notice.invalidate_cache();
         if matches!(self.submission, Submission::WorkspaceReport) {
             self.corrections.report_requests = Some(2);
         }
@@ -133,18 +137,14 @@ impl Session<'_> {
         feedback: JsonValue,
     ) -> Result<(), String> {
         let budget = self.limits.max_context_bytes;
-        let (used, count) = correction_committed_len(&self.messages, partial.as_ref(), budget)?;
-        let needed = canonical_json_len(&feedback, 0, budget)?;
-        used.checked_add(usize::from(count > 0))
-            .and_then(|n| n.checked_add(needed))
-            .filter(|&n| n <= budget)
-            .ok_or(CONTEXT_LIMIT)?;
-        let JsonValue::Array(messages) = &mut self.messages else {
-            return Err(PROTOCOL_ERROR.into());
-        };
-        messages.extend(partial);
-        messages.push(feedback);
-        Ok(())
+        append_feedback_tracked(
+            &mut self.notice,
+            &mut self.messages,
+            partial,
+            feedback,
+            budget,
+        )
+        .map_err(str::to_string)
     }
 }
 

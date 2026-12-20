@@ -134,3 +134,66 @@ test("recognizes returned tool calls only when caller preserves their meaning", 
   const c=new Continuation(); c.complete(c.prepare({...body,input:[original]}),{...reply,output:[original]});
   assert.equal(c.prepare({...body,input:[essential,essential,next]}).reuse,false);
 });
+
+test("uses byte-preserving HTTP for integers beyond the safe range", async () => {
+  let received;
+  const upstream = http.createServer(async (req, res) => {
+    const parts = [];
+    for await (const part of req) parts.push(part);
+    received = Buffer.concat(parts).toString();
+    res.end("ok");
+  });
+  const base = await listen(upstream);
+  const local = createBridge(base, "fixture");
+  try {
+    const url = await listen(local);
+    for (const number of ["9007199254740993", "-9007199254740993", "1e400"]) {
+      const raw = JSON.stringify({...body, tools: [{parameters: {enum: ["NUMBER"]}}]}).replace('"NUMBER"', number);
+      const response = await fetch(url+"/responses", {method:"POST", headers:{authorization:"Bearer fixture"}, body:raw});
+      assert.equal(await response.text(), "ok");
+      assert.equal(received, raw);
+    }
+  } finally { await stop(local); await stop(upstream); }
+});
+
+test("changes turn headers on reuse and distinguishes caller and server JSON errors", async () => {
+  const original = globalThis.WebSocket;
+  const seen = [];
+  let frame = '{"type":"response.completed","response":{"id":"a","value":9007199254740993}}';
+  globalThis.WebSocket = class extends EventTarget {
+    static CLOSING = 2;
+    constructor(_url, {headers}) {
+      super();
+      this.headers = headers;
+      this.readyState = 1;
+      queueMicrotask(() => this.dispatchEvent(new Event("open")));
+    }
+    send() {
+      seen.push(this.headers["x-codex-turn-metadata"]);
+      queueMicrotask(() => this.dispatchEvent(new MessageEvent("message", {data:frame})));
+    }
+    close() { this.readyState = 3; this.dispatchEvent(new Event("close")); }
+  };
+  const local = createBridge("http://127.0.0.1:8123/v1","fixture");
+  try {
+    const url = await listen(local);
+    const send = (headers, text = JSON.stringify(body)) => fetch(url+"/responses", {
+      method:"POST", headers:{authorization:"Bearer fixture",...headers}, body:text,
+    });
+    for (const turn of ["first","second",undefined]) {
+      const response = await send(turn ? {"x-codex-turn-metadata":turn} : {});
+      assert.equal(response.status, 200);
+      assert.match(await response.text(), /9007199254740993/);
+    }
+    assert.deepEqual(seen, ["first","second",undefined]);
+    const client = await send({}, "{");
+    assert.equal(client.status, 400);
+    assert.equal((await client.json()).error.code, "invalid_json");
+    assert.equal(seen.length, 3);
+    frame = "{";
+    const server = await send({});
+    assert.equal(server.status, 502);
+    assert.equal((await server.json()).error.code, "upstream_invalid_json");
+    assert.equal(seen.length, 4);
+  } finally { await stop(local); globalThis.WebSocket = original; }
+});

@@ -30,11 +30,37 @@ pub(crate) fn parse_max_context_bytes(opts: &Opts) -> Result<u64, String> {
     Ok(value)
 }
 
+const FOCUSED_EDIT_GUIDANCE: &str = "Work efficiently: locate the faulty code, read only the lines needed for the minimal edit, and batch that edit with code_verify(complete:true) in the same turn. Do not inspect unrelated files. Keep reasoning brief.";
+
+pub(super) fn append_edit_limits(goal: &mut String, limit: Option<usize>) {
+    let Some(limit) = limit else {
+        return;
+    };
+    goal.push_str(&format!(
+        "\nChange at most {limit} file{} in write_scope; leave all other granted files unchanged.",
+        if limit == 1 { "" } else { "s" }
+    ));
+    goal.push('\n');
+    goal.push_str(FOCUSED_EDIT_GUIDANCE);
+}
+
 pub(super) fn decode_task_stdin(bytes: &[u8]) -> Result<String, String> {
     if bytes.len() > 4000 {
         return Err("Task input exceeds 4000 UTF-8 bytes".into());
     }
     String::from_utf8(bytes.to_vec()).map_err(|_| "Task input must be valid UTF-8".into())
+}
+
+fn parse_acceptance_check(check: &str) -> Result<Vec<String>, String> {
+    let argv = selection::parse_command(check)?;
+    if argv == ["git", "diff", "--check"] {
+        return Err(
+            "git diff --check requires a Git index, which Sky excludes from the check snapshot. \
+             Check candidate files directly with a linter or test command."
+                .into(),
+        );
+    }
+    Ok(argv)
 }
 
 /// Expand only input-selection options from the exact policy admitted by the parent.
@@ -145,6 +171,15 @@ impl Plan {
     pub(super) fn prepare(base: &Path, opts: &Opts) -> Result<Self, String> {
         let timeout = parse_check_timeout(opts)?;
         let max_context_bytes = parse_max_context_bytes(opts)?;
+        let max_changed_files = match opts.one("max-changed-files") {
+            None => None,
+            Some(raw) => Some(
+                raw.parse::<usize>()
+                    .ok()
+                    .filter(|limit| (1..=64).contains(limit))
+                    .ok_or("--max-changed-files must be between 1 and 64")?,
+            ),
+        };
         let project = PathBuf::from(opts.one("project").ok_or("--project is required")?);
         let project =
             fs::canonicalize(&project).map_err(|e| format!("--project does not resolve: {e}"))?;
@@ -161,12 +196,37 @@ impl Plan {
                 base.display()
             ));
         }
-        let config = match opts.one("model") {
-            Some(model) => base_config.with_model(model)?,
-            None => base_config,
+        let config = match (opts.one("model"), opts.one("reasoning-effort")) {
+            (model, Some(level)) if base_config.provider_name == "antigravity" => {
+                let id = crate::antigravity::variant(model.unwrap_or(&base_config.model), level)?;
+                base_config.with_model(&id)?
+            }
+            (_, Some(_)) => {
+                return Err("run --reasoning-effort requires --provider antigravity".into());
+            }
+            (Some(model), None) => base_config.with_model(model)?,
+            (None, None) => base_config,
         };
-        let engine = engine::resolve(opts.one("engine"), engine::installed(&base).as_deref())?;
+        let engine = engine::for_provider(&base, opts.one("engine"), &config.provider_name)?;
+        let (oci_profile, check_image) = if matches!(engine, Engine::Docker | Engine::Podman) {
+            let profile = engine::resolve_oci_profile(&base, &project)?;
+            let image_id = engine::profile_image_id(&profile);
+            (profile, image_id)
+        } else {
+            (base.join("runtime/engine.json"), None)
+        };
 
+        if config.provider_name == "antigravity"
+            && (!opts.flag("scoped")
+                || opts.flag("apply")
+                || opts.flag("stdio")
+                || opts.one("parent-feedback-control").is_some()
+                || (engine == Engine::Host && !cfg!(windows)))
+        {
+            return Err(
+                "Antigravity requires --scoped, isolated checks and candidate-only delivery".into(),
+            );
+        }
         let task_file = opts.one("task-file");
         let task_stdin = if opts.flag("task-stdin") {
             use std::io::Read;
@@ -211,7 +271,17 @@ impl Plan {
             &build_files,
         )?;
         let scoped = opts.flag("scoped");
-        let reads = opts.all("read");
+        let mut reads = opts.all("read");
+        let private = opts.all("check-input");
+        if !private.is_empty() && config.provider_name != "antigravity" {
+            return Err("run --check-input requires --provider antigravity".into());
+        }
+        let check_only: BTreeSet<_> = pinned
+            .keys()
+            .cloned()
+            .chain(private.iter().cloned())
+            .collect();
+        reads.extend(private);
         let input_names = scoped_names(opts, &reads, &writes, task_file, &pinned, scoped)?;
         let selection = selection::select_with(
             &project,
@@ -223,15 +293,24 @@ impl Plan {
 
         let commands: Vec<Vec<String>> = checks
             .iter()
-            .map(|check| selection::parse_command(check))
+            .map(|check| parse_acceptance_check(check))
             .collect::<Result<_, _>>()?;
         if engine == Engine::Host {
+            // Windows can check a candidate without running any user command.
+            if config.provider_name == "antigravity"
+                && (commands.is_empty()
+                    || commands
+                        .iter()
+                        .any(|args| !sky::builtin_check::supported(args)))
+            {
+                return Err("Antigravity host checks require sky-file-check".into());
+            }
             for argv in &commands {
                 host_check_supported(argv)?;
             }
         }
 
-        let (goal, task_text) = match task_file {
+        let (mut goal, task_text) = match task_file {
             Some(name) => {
                 let text = contract::task_file_text(name, &selection, &scope.writable)?;
                 let mut goal = format!(
@@ -252,6 +331,14 @@ impl Plan {
                 (contract::inline_goal(task), task)
             }
         };
+        append_edit_limits(&mut goal, max_changed_files);
+        if config.provider_name == "antigravity"
+            && check_only
+                .iter()
+                .any(|name| scope.writable.contains(name) || task_file == Some(name.as_str()))
+        {
+            return Err("Check-only inputs cannot be writable or used as the task".into());
+        }
         let baselines = selection.baselines();
         for (name, expected) in &pinned {
             if scope.writable.contains(name) || baselines.get(name) != Some(expected) {
@@ -264,15 +351,34 @@ impl Plan {
             base,
             project,
             engine,
+            oci_profile,
+            check_image,
             config,
             commands,
             selection,
             scope,
             baselines,
+            check_only,
             task_text,
             goal,
             timeout,
             max_context_bytes,
+            max_changed_files,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_acceptance_check;
+
+    #[test]
+    fn repository_diff_check_reports_missing_index() {
+        let error = parse_acceptance_check("git diff '--check'").unwrap_err();
+        assert!(error.contains("Sky excludes from the check snapshot"));
+        assert!(error.contains("linter"));
+        assert!(!error.contains("--no-index"));
+        assert!(parse_acceptance_check("git diff --no-index --check -- before after").is_ok());
+        assert!(parse_acceptance_check("python3 -m py_compile app.py").is_ok());
     }
 }

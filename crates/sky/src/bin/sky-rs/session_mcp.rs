@@ -15,19 +15,18 @@ use std::time::Duration;
 
 #[path = "session_requests.rs"]
 mod requests;
+mod source_set;
 use requests::Catalog;
 
 const GUIDE: &str = concat!(
-    "Delegate one task and wait for a candidate for review. ",
-    "If the task, exact paths, and checks are known, call directly; the worker reads the source. ",
-    "Inspect the project only to resolve missing scope or checks. Never apply the candidate here. ",
-    "Request IDs identify a job within its canonical project. For status, result or cancel, pass project when the same ID exists in multiple projects."
+    "Code, test or review a PR in a copy. For PRs, read a pinned diff and create only a report. Use a unique ID, focused checks and exact paths or source_set without pre-reading. ",
+    "Require SUCCEEDED. Inspect scope, check results and relevant diff. No routine second review or auto-apply."
 );
 #[cfg(test)]
 use sky::mcp_server::rpc::{Frame, MAX_MESSAGE_BYTES as MAX_RPC};
 use sky::mcp_server::rpc::{error_response, parse_frame, read_frame, result_response};
 
-fn read(reader: &mut impl BufRead, max: usize) -> Result<Option<JsonValue>, String> {
+pub(super) fn read(reader: &mut impl BufRead, max: usize) -> Result<Option<JsonValue>, String> {
     let mut buf = Vec::new();
     reader
         .take(max as u64 + 1)
@@ -45,14 +44,14 @@ fn read(reader: &mut impl BufRead, max: usize) -> Result<Option<JsonValue>, Stri
         .map_err(|_| "Invalid MCP JSON".into())
 }
 
-fn write_response(response: &JsonValue) -> Result<(), ()> {
+pub(super) fn write_response(response: &JsonValue) -> Result<(), ()> {
     let mut out = io::stdout().lock();
     writeln!(out, "{}", json::stringify(response))
         .and_then(|_| out.flush())
         .map_err(|_| ())
 }
 
-struct Connection {
+pub(super) struct Connection {
     child: Child,
     stdin: Option<ChildStdin>,
     reader: BufReader<ChildStdout>,
@@ -60,7 +59,18 @@ struct Connection {
 }
 impl Connection {
     fn start(reg: &sky::json::JsonValue) -> Result<Self, String> {
-        let mut child = Command::new(std::env::current_exe().map_err(|e| e.to_string())?)
+        Self::start_with(reg, None)
+    }
+    pub(super) fn start_with(
+        reg: &JsonValue,
+        relay: Option<&super::provider::Bridge>,
+    ) -> Result<Self, String> {
+        let mut cmd = Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
+        if let Some(bridge) = relay {
+            cmd.env("SKY_CONTROLLER_PORT", bridge.port.to_string())
+                .env("SKY_CONTROLLER_TOKEN", &bridge.token);
+        }
+        let mut child = cmd
             .args([
                 "serve",
                 "--standalone",
@@ -108,7 +118,7 @@ impl Connection {
             .cloned()
             .ok_or_else(|| "Invalid worker response".to_string())
     }
-    fn tool(&mut self, name: &str, args: JsonValue) -> Result<JsonValue, String> {
+    pub(super) fn tool(&mut self, name: &str, args: JsonValue) -> Result<JsonValue, String> {
         let msg = self.rpc(
             "tools/call",
             util::obj(vec![("name", util::s(name)), ("arguments", args)]),
@@ -146,6 +156,7 @@ impl Drop for Connection {
 /// Authority supplied on the operator's MCP server command line.
 struct SessionGrants {
     models: Vec<String>,
+    agy_default: Option<String>,
     context_ceiling: u64,
 }
 
@@ -154,16 +165,45 @@ impl SessionGrants {
         let mut models = opts.all("allow-model");
         models.sort_unstable();
         models.dedup();
+        let mut agy_default = None;
         if !models.is_empty() {
             let config = super::config::load(base)?;
             for model in &models {
                 config.with_model(model)?;
             }
+            if config.provider_name == "antigravity" {
+                agy_default = Some(config.model);
+            }
         }
         Ok(Self {
             models,
+            agy_default,
             context_ceiling: super::runner::parse_max_context_bytes(opts)?,
         })
+    }
+
+    // Resolve before request identity lookup. The existing grant check still
+    // requires the exact resulting ID, including its effort suffix.
+    fn resolve_effort(&self, args: &JsonValue) -> Result<Option<JsonValue>, String> {
+        let Some(level) = args.get("reasoning_effort") else {
+            return Ok(None);
+        };
+        let default = self
+            .agy_default
+            .as_deref()
+            .ok_or("Effort overrides require an operator-approved Antigravity variant")?;
+        let model = match args.get("model") {
+            Some(value) => value.as_str().ok_or("Invalid model override")?,
+            None => default,
+        };
+        let id =
+            super::antigravity::variant(model, level.as_str().ok_or("Invalid reasoning_effort")?)?;
+        let mut resolved = args.clone();
+        if let JsonValue::Object(fields) = &mut resolved {
+            fields.retain(|(k, _)| k != "reasoning_effort");
+        }
+        util::set_field(&mut resolved, "model", util::s(id));
+        Ok(Some(resolved))
     }
 
     fn default_context(&self) -> u64 {
@@ -233,16 +273,30 @@ fn tools(base: &Path, grants: &SessionGrants, client: sky::mcp_server::ClientGui
                                 ("maxLength", util::n(selection::MAX_TASK_CHARS as u64)),
                                 (
                                     "description",
-                                    util::s(
-                                        "Describe the goal briefly. Put longer instructions in a selected read-only file and reference its path.",
-                                    ),
+                                    util::s(format!(
+                                        "Brief goal and task-specific constraints (1–{} characters). Skip restating scope, checks and delivery. For long specs reference a read-only file.",
+                                        selection::MAX_TASK_CHARS
+                                    )),
                                 ),
                             ]),
                         ),
                         ("project", string),
+                        ("source_set", source_set::schema()),
                         ("read", paths.clone()),
                         ("write", paths.clone()),
-                        ("create", paths.clone()),
+                        (
+                            "create",
+                            util::obj(vec![
+                                ("type", util::s("array")),
+                                ("items", util::obj(vec![("type", util::s("string"))])),
+                                (
+                                    "description",
+                                    util::s(
+                                        "New files only. Parent must contain a read, write or check_inputs file at any depth.",
+                                    ),
+                                ),
+                            ]),
+                        ),
                         ("check_inputs", paths.clone()),
                         (
                             "return_file",
@@ -251,7 +305,7 @@ fn tools(base: &Path, grants: &SessionGrants, client: sky::mcp_server::ClientGui
                                 (
                                     "description",
                                     util::s(
-                                        "Name one exact write or create path for a short text deliverable. On success use verified_artifact.untrusted_content from this receipt if present (UTF-8, up to 4096 bytes).",
+                                        "Exact write/create path for inline verified_artifact.untrusted_content (UTF-8, ≤4096 bytes).",
                                     ),
                                 ),
                             ]),
@@ -265,7 +319,7 @@ fn tools(base: &Path, grants: &SessionGrants, client: sky::mcp_server::ClientGui
                                 (
                                     "description",
                                     util::s(
-                                        "Executable check commands in the configured check environment, one command per string, e.g. python3 -m py_compile app.py. Put prose acceptance criteria in task. Commands use argv with POSIX quoting.",
+                                        "One executable command per string (argv with POSIX quoting, no .git).",
                                     ),
                                 ),
                             ]),
@@ -277,7 +331,13 @@ fn tools(base: &Path, grants: &SessionGrants, client: sky::mcp_server::ClientGui
                                 ("minimum", util::n(1)),
                                 ("maximum", util::n(grants.context_ceiling)),
                                 ("default", util::n(grants.default_context())),
-                                ("description", util::s("Worker context limit in bytes.")),
+                                (
+                                    "description",
+                                    util::s(format!(
+                                        "Worker context limit in bytes (1-{}).",
+                                        grants.context_ceiling
+                                    )),
+                                ),
                             ]),
                         ),
                     ]);
@@ -297,6 +357,35 @@ fn tools(base: &Path, grants: &SessionGrants, client: sky::mcp_server::ClientGui
                             ]),
                         );
                     }
+                    if grants.agy_default.is_some() {
+                        let levels: Vec<_> = super::antigravity::EFFORTS
+                            .iter()
+                            .copied()
+                            .filter(|level| {
+                                grants
+                                    .models
+                                    .iter()
+                                    .any(|id| super::antigravity::effort(id) == Some(*level))
+                            })
+                            .map(String::from)
+                            .collect();
+                        if !levels.is_empty() {
+                            util::set_field(
+                                &mut properties,
+                                "reasoning_effort",
+                                util::obj(vec![
+                                    ("type", util::s("string")),
+                                    ("enum", util::strings(&levels)),
+                                    (
+                                        "description",
+                                        util::s(
+                                            "Change the effort of the selected or default Antigravity model. The exact resulting variant must be operator-approved.",
+                                        ),
+                                    ),
+                                ]),
+                            );
+                        }
+                    }
                     properties
                 }),
                 (
@@ -312,8 +401,14 @@ fn tools(base: &Path, grants: &SessionGrants, client: sky::mcp_server::ClientGui
         ),
     ])];
     for (name, description) in [
-        ("sky_status", "Read current job state"),
-        ("sky_result", "Read candidate and final receipt"),
+        (
+            "sky_status",
+            "Check an interrupted request by project and original ID.",
+        ),
+        (
+            "sky_result",
+            "Recover a missing result or full usage by project and original ID.",
+        ),
         ("sky_cancel", "Cancel the job cooperatively"),
     ] {
         out.push(util::obj(vec![
@@ -400,7 +495,8 @@ fn scope(base: &Path, args: &JsonValue) -> Result<Opts, String> {
     {
         return Err("Choose a dedicated project outside the installation".into());
     }
-    let engine = super::engine::resolve(None, super::engine::installed(base).as_deref())?;
+    let engine =
+        super::engine::for_provider(base, None, &super::config::load(base)?.provider_name)?;
     let mut opts = Opts::default();
     opts.flags.insert("scoped".into());
     for (k, v) in [
@@ -430,6 +526,7 @@ fn scope(base: &Path, args: &JsonValue) -> Result<Opts, String> {
                     | "task"
                     | "request_id"
                     | "checks"
+                    | "source_set"
                     | "read"
                     | "write"
                     | "create"
@@ -462,15 +559,8 @@ fn scope(base: &Path, args: &JsonValue) -> Result<Opts, String> {
             let mut names = Vec::new();
             for row in rows {
                 let name = row.as_str().ok_or("Invalid scope value")?;
-                if matches!(flag, "write" | "create")
-                    && name.split('/').any(|p| {
-                        matches!(
-                            p.to_ascii_lowercase().as_str(),
-                            "agents.md" | ".codex" | ".sky-agent"
-                        )
-                    })
-                {
-                    return Err("Delegation cannot change agent settings".into());
+                if matches!(flag, "write" | "create") {
+                    validate_edit_path(name)?;
                 }
                 names.push(name.into());
             }
@@ -498,7 +588,24 @@ fn scope(base: &Path, args: &JsonValue) -> Result<Opts, String> {
         let resolved = super::config::load(base)?.with_model(model)?;
         opts.values.insert("model".into(), vec![resolved.model]);
     }
+    // The fingerprint binds the selector; the saved policy contains only
+    // exact paths, so replay never enumerates the directory again.
+    if let Some(set) = args.get("source_set") {
+        source_set::discover(&project, set, &mut opts)?;
+    }
     Ok(opts)
+}
+
+fn validate_edit_path(name: &str) -> Result<(), String> {
+    if name.split('/').any(|p| {
+        matches!(
+            p.to_ascii_lowercase().as_str(),
+            "agents.md" | ".codex" | ".sky-agent"
+        )
+    }) {
+        return Err("Delegation cannot change agent settings".into());
+    }
+    Ok(())
 }
 
 struct Job {
@@ -526,7 +633,7 @@ impl Job {
 fn send(id: &JsonValue, result: JsonValue) {
     let _ = write_response(&result_response(id.clone(), result));
 }
-fn content(result: Result<JsonValue, String>, compact_receipt: bool) -> JsonValue {
+pub(super) fn content(result: Result<JsonValue, String>, compact_receipt: bool) -> JsonValue {
     let text = match result {
         Ok(v) => {
             use sky::mcp_server::ReplyView;
@@ -550,7 +657,22 @@ fn content(result: Result<JsonValue, String>, compact_receipt: bool) -> JsonValu
         ("isError", JsonValue::Bool(true)),
     ])
 }
-fn terminal(result: &JsonValue) -> bool {
+
+const SESSION_JOB_LIMIT: usize = 64;
+
+fn capacity_error(active: bool, new_key: bool, jobs: usize) -> Option<String> {
+    if new_key && jobs >= SESSION_JOB_LIMIT {
+        Some(format!(
+            "Session job budget exhausted ({SESSION_JOB_LIMIT} distinct request keys)"
+        ))
+    } else if active {
+        Some("Session busy. Retry when the active Sky job finishes.".into())
+    } else {
+        None
+    }
+}
+
+pub(super) fn terminal(result: &JsonValue) -> bool {
     matches!(
         result.get("state").and_then(JsonValue::as_str),
         Some("SUCCEEDED" | "FAILED" | "CANCELLED" | "INTERRUPTED")
@@ -633,7 +755,7 @@ impl Replay {
 pub fn serve(base: &Path, opts: &Opts) -> Result<i32, String> {
     let base = base.canonicalize().map_err(|_| "Missing installation")?;
     let grants = SessionGrants::new(&base, opts)?;
-    let compact_replies = opts.flag("compact-replies");
+    let mut compact_replies = opts.flag("compact-replies");
     let mut reader = io::stdin().lock();
     let mut client_guide = None;
     let mut jobs = BTreeMap::<(String, String), Job>::new();
@@ -679,8 +801,9 @@ pub fn serve(base: &Path, opts: &Opts) -> Result<i32, String> {
         let params = request.params;
         let response = match request.method.as_str() {
             "initialize" => {
-                client_guide
-                    .get_or_insert_with(|| sky::mcp_server::ClientGuide::from_initialize(&params));
+                client_guide.get_or_insert_with(|| {
+                    sky::mcp_server::ClientGuide::negotiate(&params, &mut compact_replies)
+                });
                 result_response(
                     id,
                     util::obj(vec![
@@ -704,7 +827,7 @@ pub fn serve(base: &Path, opts: &Opts) -> Result<i32, String> {
                         (
                             "instructions",
                             util::s(
-                                "Use sky_delegate for a project task and wait for its terminal receipt.",
+                                "Call sky_delegate once. Await the receipt without polling. Reuse passed checks. Expand review for risk, coverage gaps or explicit requirements. For questions about Sky see https://github.com/teo-nex/Sky#readme",
                             ),
                         ),
                     ]),
@@ -722,6 +845,12 @@ pub fn serve(base: &Path, opts: &Opts) -> Result<i32, String> {
                         .and_then(JsonValue::as_str)
                         .ok_or("Missing tool name")?;
                     let args = params.get("arguments").unwrap_or(&null);
+                    let resolved = if name == "sky_delegate" {
+                        grants.resolve_effort(args)?
+                    } else {
+                        None
+                    };
+                    let args = resolved.as_ref().unwrap_or(args);
                     let ident = args
                         .get("request_id")
                         .and_then(JsonValue::as_str)
@@ -816,8 +945,11 @@ pub fn serve(base: &Path, opts: &Opts) -> Result<i32, String> {
                     if !locked {
                         return start_replay(request, None, &mut waiters, &mut replays);
                     }
-                    let at_capacity = jobs.values().any(|j| j.active.load(Ordering::Acquire))
-                        || (!jobs.contains_key(&key) && jobs.len() >= 64);
+                    let admission_error = capacity_error(
+                        jobs.values().any(|j| j.active.load(Ordering::Acquire)),
+                        !jobs.contains_key(&key),
+                        jobs.len(),
+                    );
                     let mut conn = if let Some(reg) = existing {
                         if !delegate {
                             return saved_tool(&reg, name, &worker_args).map(Some);
@@ -844,16 +976,16 @@ pub fn serve(base: &Path, opts: &Opts) -> Result<i32, String> {
                             }
                             Err(error) => return Err(error),
                         }
-                        if at_capacity {
-                            return Err("Session job budget exhausted".into());
+                        if let Some(error) = admission_error {
+                            return Err(error);
                         }
                         conn
                     } else {
                         if !delegate {
                             return Err("Unknown request ID".into());
                         }
-                        if at_capacity {
-                            return Err("Session job budget exhausted".into());
+                        if let Some(error) = admission_error {
+                            return Err(error);
                         }
                         // Pin the already resolved project, even if an input alias changes concurrently.
                         let mut canonical = args.clone();
@@ -1020,8 +1152,49 @@ mod tests {
                     Some(&util::strings(&["granted".into()]))
                 );
             }
+            let task = properties.get("task").unwrap();
+            assert_eq!(task.get("minLength").unwrap().as_u64(), Some(1));
+            assert_eq!(
+                task.get("maxLength").unwrap().as_u64(),
+                Some(selection::MAX_TASK_CHARS as u64)
+            );
+            assert!(
+                task.get("description")
+                    .unwrap()
+                    .as_str()
+                    .unwrap()
+                    .contains(&selection::MAX_TASK_CHARS.to_string())
+            );
+            let checks = properties.get("checks").unwrap();
+            assert_eq!(checks.get("maxItems").unwrap().as_u64(), Some(16));
+            assert!(
+                checks
+                    .get("description")
+                    .unwrap()
+                    .as_str()
+                    .unwrap()
+                    .contains("executable")
+            );
+            let create = properties.get("create").unwrap();
+            assert!(
+                create
+                    .get("description")
+                    .unwrap()
+                    .as_str()
+                    .unwrap()
+                    .contains("check_inputs")
+            );
             let limit = properties.get("max_context_bytes").unwrap();
+            assert_eq!(limit.get("minimum").unwrap().as_u64(), Some(1));
             assert_eq!(limit.get("maximum").unwrap().as_u64(), Some(ceiling));
+            assert!(
+                limit
+                    .get("description")
+                    .unwrap()
+                    .as_str()
+                    .unwrap()
+                    .contains(&ceiling.to_string())
+            );
             assert_eq!(
                 limit.get("default").unwrap().as_u64(),
                 Some(192_000.min(ceiling))
@@ -1053,6 +1226,20 @@ mod tests {
                 grants
                     .authorize(&util::obj(vec![]), grants.default_context())
                     .is_ok()
+            );
+        }
+    }
+
+    #[test]
+    fn capacity_errors_distinguish_busy_from_exhausted() {
+        assert_eq!(capacity_error(false, true, SESSION_JOB_LIMIT - 1), None);
+        assert_eq!(capacity_error(false, false, SESSION_JOB_LIMIT), None);
+        assert!(capacity_error(true, true, 1).unwrap().contains("busy"));
+        for active in [false, true] {
+            assert!(
+                capacity_error(active, true, SESSION_JOB_LIMIT)
+                    .unwrap()
+                    .contains("budget exhausted")
             );
         }
     }

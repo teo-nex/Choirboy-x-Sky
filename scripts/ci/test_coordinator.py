@@ -119,7 +119,7 @@ class TransportTest(unittest.TestCase):
                       mock.patch.object(native, "run_logged", side_effect=log),
                       self.assertRaises(ReachedCargoTest)):
                     native.build(args, {"commit": "a" * 40, "platform": "windows-x86_64"})
-                self.assertEqual(targets[-1].parent, job)
+                self.assertEqual(targets[-1].parent, job.resolve())
             self.assertTrue(stale.is_dir())
             self.assertNotEqual(targets[0], targets[1])
 

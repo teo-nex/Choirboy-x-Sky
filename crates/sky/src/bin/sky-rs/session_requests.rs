@@ -41,18 +41,54 @@ fn registration(base: &Path, sha: &str) -> Result<JsonValue, String> {
 }
 
 #[derive(Default)]
+struct History {
+    rows: BTreeMap<String, Vec<JsonValue>>,
+    // A damaged record has no reliable request ID. Use the policy digest
+    // bound to its job directory to isolate the affected project.
+    damaged: Vec<(PathBuf, String)>,
+}
+
+fn affected_project(base: &Path, prefix: &str) -> Option<String> {
+    let dir = base.join("policies");
+    util::reject_symlink_components(&dir).ok()?;
+    let mut matching = Vec::new();
+    for entry in fs::read_dir(dir).ok()? {
+        let path = entry.ok()?.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("json") {
+            continue;
+        }
+        let Some(sha) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if hex(sha, 64) && sha.starts_with(prefix) {
+            matching.push(path);
+        }
+    }
+    let [path] = matching.as_slice() else {
+        return None;
+    };
+    let bytes = sky::contract::read_control_file(path).ok()?;
+    if sky::sha256::hex(bytes.as_bytes()) != path.file_stem()?.to_str()? {
+        return None;
+    }
+    let policy = json::parse_control(&bytes).ok()?;
+    let project = util::get_str(&policy, "project")?;
+    Path::new(project).is_absolute().then(|| project.to_owned())
+}
+
+#[derive(Default)]
 pub(super) struct Catalog {
     // Pre-index clients wrote only the fixed-policy REQUEST. Scan those once
     // per connection; new clients publish per-project bindings before submit.
-    historical: OnceLock<BTreeMap<String, Vec<JsonValue>>>,
+    historical: OnceLock<History>,
 }
 
 impl Catalog {
-    fn scan(base: &Path) -> Result<BTreeMap<String, Vec<JsonValue>>, String> {
-        let mut rows = BTreeMap::<String, Vec<JsonValue>>::new();
+    fn scan(base: &Path) -> Result<History, String> {
+        let mut history = History::default();
         let runs = base.join("runs");
         if !exists(&runs)? {
-            return Ok(rows);
+            return Ok(history);
         }
         for dir in fs::read_dir(runs).map_err(|e| e.to_string())? {
             let dir = dir.map_err(|e| e.to_string())?;
@@ -74,21 +110,34 @@ impl Catalog {
                 if !exists(&path)? {
                     continue;
                 }
-                let row = read_row(&path)?;
+                let row = match read_row(&path) {
+                    Ok(row)
+                        if util::get_str(&row, "request_id").is_some()
+                            && util::get_str(&row, "policy_sha256")
+                                .is_some_and(|sha| hex(sha, 64) && sha.starts_with(prefix)) =>
+                    {
+                        row
+                    }
+                    _ => {
+                        let owner = affected_project(base, prefix).ok_or_else(|| {
+                            format!(
+                                "Cannot identify damaged historical request: {}",
+                                path.display()
+                            )
+                        })?;
+                        history.damaged.push((path, owner));
+                        continue;
+                    }
+                };
                 if row.get("session_project") == Some(&JsonValue::Null) {
                     continue;
                 }
                 let id =
                     util::get_str(&row, "request_id").ok_or("Invalid historical request ID")?;
-                if !util::get_str(&row, "policy_sha256")
-                    .is_some_and(|sha| hex(sha, 64) && sha.starts_with(prefix))
-                {
-                    return Err("Invalid historical policy binding".into());
-                }
-                rows.entry(id.to_owned()).or_default().push(row);
+                history.rows.entry(id.to_owned()).or_default().push(row);
             }
         }
-        Ok(rows)
+        Ok(history)
     }
 
     fn legacy(
@@ -102,7 +151,17 @@ impl Catalog {
         }
         let historical = self.historical.get().unwrap();
         let mut found = BTreeMap::new();
-        for row in historical.get(id).into_iter().flatten() {
+        if let Some((path, _)) = historical
+            .damaged
+            .iter()
+            .find(|(_, owner)| filter.is_none_or(|project| project == owner))
+        {
+            return Err(format!(
+                "Damaged historical request: {}. Restore it or specify an unaffected project.",
+                path.display()
+            ));
+        }
+        for row in historical.rows.get(id).into_iter().flatten() {
             if let Some(project) = util::get_str(row, "session_project")
                 && filter.is_some_and(|f| f != project)
             {
@@ -361,6 +420,10 @@ impl Request {
     }
 }
 fn legacy_scope_matches(base: &Path, args: &JsonValue, policy: &JsonValue) -> Result<bool, String> {
+    // Pre-fingerprint clients could only have requested explicit paths.
+    if args.get("source_set").is_some() {
+        return Ok(false);
+    }
     let opts = scope(base, args)?;
     let reads = opts
         .all("read")
@@ -428,6 +491,42 @@ mod tests {
             util::set_field(&mut policy, key, value);
             assert!(legacy_scope_matches(&base, &args, &policy).unwrap());
         }
+    }
+
+    #[test]
+    fn damaged_history_is_scoped_to_its_verified_policy_owner() {
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("sky-history-{}", super::super::super::unique_id()));
+        util::ensure_dir(&root.join("policies"), 0o700).unwrap();
+        let a = root.join("a");
+        let b = root.join("b");
+        fs::create_dir(&a).unwrap();
+        fs::create_dir(&b).unwrap();
+        let bytes = json::stringify(&util::obj(vec![
+            ("project", util::s(a.to_str().unwrap())),
+            ("session", util::s("test")),
+        ]));
+        let sha = sky::sha256::hex(bytes.as_bytes());
+        let policy = root.join("policies").join(format!("{sha}.json"));
+        util::write_new(&policy, bytes.as_bytes(), 0o600).unwrap();
+        let job = root
+            .join("runs")
+            .join(format!("agent-{}/job-1", &sha[..24]));
+        util::ensure_dir(&job, 0o700).unwrap();
+        fs::write(job.join("REQUEST.json"), "{").unwrap();
+        let catalog = Catalog::default();
+        assert!(catalog.request(&root, "new", b.to_str(), true).is_ok());
+        assert!(catalog.request(&root, "same", a.to_str(), true).is_err());
+        assert!(catalog.request(&root, "same", None, false).is_err());
+        fs::write(policy, "invalid").unwrap();
+        assert!(
+            Catalog::default()
+                .request(&root, "other", b.to_str(), true)
+                .is_err()
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

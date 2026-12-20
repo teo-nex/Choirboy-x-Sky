@@ -43,6 +43,7 @@ pub struct Decoder {
     allow_gzip: bool,
     gzip_encoded: bool,
     turn_state: Option<String>,
+    retry_after_seconds: Option<u64>,
     header_buf: Vec<u8>,
     headers_bytes_parsed: usize,
     body_bytes_read: usize,
@@ -65,6 +66,7 @@ impl Decoder {
             allow_gzip: false,
             gzip_encoded: false,
             turn_state: None,
+            retry_after_seconds: None,
             header_buf: Vec::new(),
             headers_bytes_parsed: 0,
             body_bytes_read: 0,
@@ -86,6 +88,13 @@ impl Decoder {
     /// Only a single bounded, visible-ASCII value from the final 200 response.
     pub fn codex_turn_state(&self) -> Option<&str> {
         self.turn_state.as_deref()
+    }
+
+    /// Only expose an unambiguous delta after validating the complete 429 head.
+    pub fn retry_after_seconds(&self) -> Option<u64> {
+        self.status
+            .filter(|&s| s == 429)
+            .and(self.retry_after_seconds)
     }
 
     pub fn gzip_encoded(&self) -> bool {
@@ -383,6 +392,7 @@ impl Decoder {
 
         let status_code = self.parse_status_line(status_line)?;
         let mut saw_turn_state = false;
+        let mut saw_retry_after = false;
         let mut content_encoding = None;
 
         let mut seen_cl = false;
@@ -420,7 +430,17 @@ impl Decoder {
 
             let trimmed_val = trim_sp_ht(value);
 
-            if key.eq_ignore_ascii_case(b"x-codex-turn-state") && status_code == 200 {
+            if status_code == 429 && key.eq_ignore_ascii_case(b"retry-after") {
+                self.retry_after_seconds =
+                    if !saw_retry_after && trimmed_val.iter().all(u8::is_ascii_digit) {
+                        std::str::from_utf8(trimmed_val)
+                            .ok()
+                            .and_then(|v| v.parse().ok())
+                    } else {
+                        None
+                    };
+                saw_retry_after = true;
+            } else if key.eq_ignore_ascii_case(b"x-codex-turn-state") && status_code == 200 {
                 self.turn_state = if !saw_turn_state
                     && (1..=4096).contains(&trimmed_val.len())
                     && trimmed_val.iter().all(u8::is_ascii_graphic)
@@ -678,6 +698,30 @@ mod tests {
 
         // Trailing byte rejection
         assert!(d.push(b"x").is_err());
+    }
+
+    #[test]
+    fn retry_after_requires_one_delta_on_a_complete_429() {
+        for (status, header, expected) in [
+            (429, "Retry-After: 2", Some(2)),
+            (429, "rETRY-AFTER: 0", Some(0)),
+            (429, "Retry-After: +1", None),
+            (429, "Retry-After: 18446744073709551616", None),
+            (429, "Retry-After: 1.5", None),
+            (429, "Retry-After: Wed, 21 Oct 2015 07:28:00 GMT", None),
+            (429, "Retry-After: 1\r\nRetry-After: 2", None),
+            (429, "Retry-After: x\r\nRetry-After: 1", None),
+            (503, "Retry-After: 2", None),
+        ] {
+            let mut d = Decoder::new();
+            let wire = format!(
+                "HTTP/1.1 103 Early Hints\r\nRetry-After: 4\r\n\r\nHTTP/1.1 {status} Error\r\n{header}\r\n"
+            );
+            d.push(wire.as_bytes()).unwrap();
+            assert_eq!(d.retry_after_seconds(), None);
+            assert_eq!(d.push(b"\r\n").unwrap_err(), HTTP_STATUS_ERROR);
+            assert_eq!(d.retry_after_seconds(), expected);
+        }
     }
 
     #[test]

@@ -28,7 +28,10 @@ impl Run<'_> {
     ) -> Assessment<'a> {
         let run = &self.run;
         let Plan {
-            selection, scope, ..
+            selection,
+            scope,
+            max_changed_files,
+            ..
         } = &self.plan;
         let interruption = exit.interruption();
         let verification = if *exit == WorkerExit::Exited(Some(0)) {
@@ -57,6 +60,7 @@ impl Run<'_> {
                 &scope.writable,
                 &scope.creates,
                 &docs.check_ids,
+                *max_changed_files,
             ) {
                 Ok((value, snaps)) => {
                     candidate = Some(Candidate {
@@ -94,11 +98,13 @@ impl Run<'_> {
             checks_exceeded = timed_out_checks(response, &docs.check_ids);
             if checks_exceeded.is_empty() {
                 status = Some("INCOMPLETE_SUBMISSION");
-                if error.is_none() {
-                    error = Some(
-                        "INCOMPLETE_SUBMISSION: worker did not complete all acceptance checks"
-                            .into(),
-                    );
+                let failed_tool = failed_submission_tool(response);
+                if error.is_none() || failed_tool {
+                    error = Some(if failed_tool {
+                        "INCOMPLETE_SUBMISSION: a tool failed in the last submission turn. Resolve the failure and retry code_verify with complete:true.".into()
+                    } else {
+                        "INCOMPLETE_SUBMISSION: no successful final verification was recorded. Resolve any remaining issues and retry code_verify with complete:true.".into()
+                    });
                 }
             } else {
                 error = Some("CHECK_TIMEOUT".into());
@@ -116,6 +122,58 @@ impl Run<'_> {
         }
     }
 }
+
+pub(super) fn changed_file_count(
+    selection: &Selection,
+    writable: &[String],
+    snapshots: &BTreeMap<String, sky::native_fs::FileSnapshot>,
+) -> usize {
+    writable
+        .iter()
+        .filter(|name| {
+            selection.files.get(*name).map(|file| &file.sha256)
+                != snapshots.get(*name).map(|file| &file.sha256)
+        })
+        .count()
+}
+
+pub(super) fn failed_submission_tool(response: &JsonValue) -> bool {
+    let turns = response
+        .get("turns")
+        .and_then(JsonValue::as_array)
+        .into_iter()
+        .flatten();
+    for turn in turns.rev() {
+        let calls = turn.get("tool_calls").and_then(JsonValue::as_array);
+        let results = turn.get("tool_results").and_then(JsonValue::as_array);
+        let (Some(calls), Some(results)) = (calls, results) else {
+            continue;
+        };
+        if calls.len() != results.len() {
+            continue;
+        }
+        if let Some(verify_index) = calls.iter().rposition(|call| {
+            call.get("name").and_then(JsonValue::as_str) == Some("code_verify")
+                && call
+                    .get("arguments")
+                    .and_then(|arguments| arguments.get("complete"))
+                    == Some(&JsonValue::Bool(true))
+        }) {
+            return calls[..verify_index]
+                .iter()
+                .zip(&results[..verify_index])
+                .any(|(call, result)| {
+                    call.get("id")
+                        .and_then(JsonValue::as_str)
+                        .zip(result.get("id").and_then(JsonValue::as_str))
+                        .is_some_and(|(call_id, result_id)| call_id == result_id)
+                        && result.get("ok") == Some(&JsonValue::Bool(false))
+                });
+        }
+    }
+    false
+}
+
 fn json_truthy(value: &JsonValue) -> bool {
     match value {
         JsonValue::Null => false,
@@ -244,6 +302,7 @@ pub(super) fn check_backend_failed(response: &JsonValue) -> bool {
         })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn validate_verified(
     run: &Path,
     response: &JsonValue,
@@ -252,6 +311,7 @@ fn validate_verified(
     writable: &[String],
     creates: &[String],
     check_ids: &[String],
+    max_changed_files: Option<usize>,
 ) -> Result<
     (
         receipt::Receipt,
@@ -288,6 +348,14 @@ fn validate_verified(
         return Err("Candidate workspace missing".into());
     }
     let snaps = receipt.capture(&candidate, writable)?;
+    if let Some(limit) = max_changed_files {
+        let changed = changed_file_count(selection, writable, &snaps);
+        if changed > limit {
+            return Err(format!(
+                "Candidate changes {changed} files; this policy allows at most {limit}"
+            ));
+        }
+    }
     Ok((receipt, snaps))
 }
 

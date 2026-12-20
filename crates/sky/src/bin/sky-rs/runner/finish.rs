@@ -68,6 +68,7 @@ pub(super) fn terminal_failure_result(
     run: &Path,
     config: &config::ConfigFile,
     check_backend: &str,
+    check_image: Option<&str>,
     started: Instant,
     error: &str,
 ) -> JsonValue {
@@ -98,6 +99,9 @@ pub(super) fn terminal_failure_result(
         ("usage", usage),
         ("status", s("FAILED")),
     ]);
+    if let Some(image_id) = check_image {
+        util::set_field(&mut result, "check_image", s(image_id));
+    }
     if let Some(code) = terminal_error_code(error) {
         util::set_field(&mut result, "error_code", s(code));
     }
@@ -107,17 +111,13 @@ pub(super) fn terminal_failure_result(
 pub(super) fn write_terminal_failure(
     run: &Path,
     trace: &Path,
-    config: &config::ConfigFile,
-    check_backend: &str,
-    started: Instant,
-    error: &str,
+    result: &JsonValue,
     stdio: bool,
 ) -> Result<(), String> {
-    let result = terminal_failure_result(run, config, check_backend, started, error);
-    let written = persist_terminal_failure(run, trace, &result);
+    let written = persist_terminal_failure(run, trace, result);
     if stdio {
         // Preserve the original failure and the outcome of persisting it even if the relay left.
-        let _ = print_result(&result, true);
+        let _ = print_result(result, true);
     }
     written
 }
@@ -195,6 +195,7 @@ impl Run<'_> {
         docs: &contract::Documents,
         response: &JsonValue,
         exit: WorkerExit,
+        external: Option<&crate::antigravity::Report>,
     ) -> Result<Outcome, String> {
         let Self {
             run,
@@ -252,7 +253,9 @@ impl Run<'_> {
                     failed_checks.observe_live(event);
                 }
             });
-        let usage = run_usage(run, response, attempts);
+        let usage = external
+            .map(crate::antigravity::Report::tokens)
+            .unwrap_or_else(|| run_usage(run, response, attempts));
         let source_changed = if applied {
             JsonValue::Bool(false)
         } else {
@@ -295,6 +298,12 @@ impl Run<'_> {
             ("source_changed_without_apply", source_changed),
             ("usage", usage),
         ]);
+        if let Some(agent) = external {
+            util::set_field(&mut result, "external_agent", agent.json());
+        }
+        if let Some(image_id) = &self.plan.check_image {
+            util::set_field(&mut result, "check_image", s(image_id));
+        }
         if let Some((_, text)) = handoff {
             util::set_field(&mut result, "handoff_text", s(text));
         }
@@ -361,14 +370,8 @@ impl Run<'_> {
                 "candidate_receipt_sha256",
                 s(receipt.sha256.clone()),
             );
-            let changed = scope
-                .writable
-                .iter()
-                .filter(|name| {
-                    selection.files.get(*name).map(|file| &file.sha256)
-                        != writable_snaps.get(*name).map(|file| &file.sha256)
-                })
-                .count();
+            let changed =
+                acceptance::changed_file_count(selection, &scope.writable, writable_snaps);
             util::set_field(&mut result, "changed_file_count", n(changed as u64));
             let rows = value
                 .verification
@@ -387,6 +390,34 @@ impl Run<'_> {
                 })
                 .collect();
             util::set_field(&mut result, "checks", JsonValue::Array(rows));
+            util::set_field(&mut result, "checks_scope", s("verified_candidate"));
+            if applied {
+                let changes = writable_snaps
+                    .iter()
+                    .filter_map(|(name, snapshot)| {
+                        let published = selection
+                            .files
+                            .get(name)
+                            .map_or(sky::candidate_delivery::NEW_OUTPUT_MODE, |file| {
+                                file.mode & 0o777
+                            });
+                        (published != snapshot.mode).then(|| {
+                            (
+                                name.clone(),
+                                obj(vec![
+                                    ("checked", n(snapshot.mode as u64)),
+                                    ("published", n(published as u64)),
+                                ]),
+                            )
+                        })
+                    })
+                    .collect();
+                util::set_field(
+                    &mut result,
+                    "applied_mode_changes",
+                    JsonValue::Object(changes),
+                );
+            }
         }
         if !ok && let Some(check) = failed_checks.last(response) {
             util::set_field(&mut result, "last_failed_check", check);
@@ -409,7 +440,31 @@ impl Run<'_> {
             util::set_field(&mut result, "work_reuse_key_v1", s(key));
         }
         record_cancel_source(&mut result, cancel_path.as_deref());
-        save_json(&run.join("RESULT.json"), &result)?;
+        // Publishing the receipt is the last fallible step. Never let a late
+        // write failure fall through to the pre-execution failure handler.
+        let publication = save_json(&run.join("RESULT.json"), &result);
+        let (status, result_ok) = if let Err(message) = &publication {
+            util::set_field(&mut result, "execution_status", s(status));
+            util::set_field(&mut result, "publication_error", s(message));
+            util::set_field(&mut result, "status", s("FAILED"));
+            util::set_field(&mut result, "ok", JsonValue::Bool(false));
+            if result.get("error").and_then(JsonValue::as_str).is_none() {
+                util::set_field(&mut result, "error", s(message));
+                util::set_field(&mut result, "error_code", s("RESULT_WRITE_FAILED"));
+            }
+            if applied {
+                util::set_field(
+                    &mut result,
+                    "next_step",
+                    s(
+                        "Changes were applied. Inspect APPLY-STATUS.json and the project before retrying.",
+                    ),
+                );
+            }
+            ("FAILED", false)
+        } else {
+            (status, result_ok)
+        };
         run_event(
             trace,
             "run_done",
@@ -429,7 +484,7 @@ impl Run<'_> {
                 ("elapsed_ms", n((seconds * 1000.0).round().max(0.0) as u64)),
             ],
         );
-        let code = if interruption.is_some() {
+        let code = if publication.is_err() || interruption.is_some() {
             2
         } else if result.get("ok") == Some(&JsonValue::Bool(true)) {
             0

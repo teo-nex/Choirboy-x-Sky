@@ -310,7 +310,7 @@ fn pinned_source_digest(source: &CloneSource, max_bytes: usize) -> Result<Option
     #[cfg(feature = "study-public-inputs")]
     {
         let bytes = read_source_bytes(source, max_bytes)?;
-        return Ok(Some(crate::sha256::hex(&bytes)));
+        Ok(Some(crate::sha256::hex(&bytes)))
     }
     #[cfg(not(feature = "study-public-inputs"))]
     {
@@ -462,7 +462,11 @@ fn copy_check_file(
     if *bytes > 32 * 1024 * 1024 {
         return Err(COMMAND_FAILED.into());
     }
-    let mode = if source.meta.permission_mode & 0o111 == 0 {
+    // The enclosing check tree is private (0700). The standalone client
+    // must present the same file mode to a check as the verified candidate.
+    let mode = if cfg!(feature = "standalone-client") {
+        source.meta.permission_mode
+    } else if source.meta.permission_mode & 0o111 == 0 {
         0o600
     } else {
         0o700

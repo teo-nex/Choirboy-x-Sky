@@ -141,7 +141,7 @@ class Upstream {
             if (typeof event.type !== "string" || !/^[a-zA-Z0-9._-]{1,128}$/.test(event.type)) throw Error("ws_invalid_event");
             if (res.writableLength > maxFrame) throw Error("ws_slow_reader");
             if (!res.headersSent) res.writeHead(200,{"content-type":"text/event-stream","cache-control":"no-store"});
-            res.write("event: "+event.type+"\ndata: "+JSON.stringify(event)+"\n\n");
+            res.write("event: "+event.type+"\ndata: "+compactArguments(text)+"\n\n");
             if (event.type === "response.completed") { this.history.complete(request,event.response);resolve(); }
             else if (["response.failed","response.incomplete","error"].includes(event.type)) reject(Error("ws_response_failed"));
           } catch (e) {reject(e);}
@@ -173,9 +173,23 @@ export function createBridge(baseURL, allowedModel, observe, prepare = body => b
       const headers = headersFor(req);
       if (!headers.authorization) return fail(res,401,"missing_authorization");
       const text = models ? undefined : await readBody(req);
-      const body = models ? null : JSON.parse(text);
+      // JSON numbers outside the safe integer range must retain their wire
+      // spelling. Send the original body through the existing HTTP path.
+      let body = null, useRawHTTP = false;
+      if (!models) {
+        try {
+          body = JSON.parse(text, (_key, value) => {
+            if (typeof value === "number" && (!Number.isFinite(value) ||
+                (Number.isInteger(value) && !Number.isSafeInteger(value)))) useRawHTTP = true;
+            return value;
+          });
+        } catch (error) {
+          if (error instanceof SyntaxError) return fail(res,400,"invalid_json");
+          throw error;
+        }
+      }
       const session = headers.session_id || headers["session-id"] || headers["x-session-id"] || body?.prompt_cache_key;
-      if (models || !body || body.model !== allowedModel || body.stream !== true || !Array.isArray(body.input) ||
+      if (models || useRawHTTP || !body || body.model !== allowedModel || body.stream !== true || !Array.isArray(body.input) ||
           !Array.isArray(body.tools) || !body.tools.length || body.previous_response_id || body.conversation ||
           body.store === true || body.background || body.input.some(item=>item?.type==="item_reference") ||
           typeof session !== "string" || !session || session.length > 512 || req.headers["x-codex-turn-state"]) {
@@ -193,13 +207,22 @@ export function createBridge(baseURL, allowedModel, observe, prepare = body => b
         return;
       }
       const key = signature([digest(headers.authorization),session,body.model]);
+      const handshake = signature([headers["x-codex-window-id"], headers["x-codex-turn-metadata"]]);
       connection = sessions.get(key);
+      // A WebSocket handshake cannot be updated in place. Retire only idle
+      // connections. An overlapping request already gets its own socket.
+      if (connection && !connection.busy && connection.handshake !== handshake) {
+        sessions.delete(key);
+        connection.close();
+        connection = undefined;
+      }
       if (!connection || connection.busy || connection.socket.readyState >= WebSocket.CLOSING) {
         if (sockets.size >= maxSessions) return fail(res,503,"ws_session_limit");
         const overlapping = connection?.busy;
         connection = new Upstream(base.replace(/^http/,"ws")+"/responses",headers,closed=>{
           sockets.delete(closed); if (sessions.get(key)===closed) sessions.delete(key);
         });
+        connection.handshake = handshake;
         sockets.add(connection);
         if (!overlapping) sessions.set(key,connection);
       }
@@ -212,7 +235,7 @@ export function createBridge(baseURL, allowedModel, observe, prepare = body => b
         return res.end();
       }
       const tooLarge=err?.message==="request_too_large";
-      fail(res,tooLarge?413:(err instanceof SyntaxError?400:502),tooLarge?"request_too_large":(err instanceof SyntaxError?"invalid_json":"upstream_failed"));
+      fail(res,tooLarge?413:502,tooLarge?"request_too_large":(err instanceof SyntaxError?"upstream_invalid_json":"upstream_failed"));
     }
   });
   server.on("close",()=>{for(const socket of sockets) socket.close();});

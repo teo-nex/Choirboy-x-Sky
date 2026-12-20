@@ -25,6 +25,7 @@ impl Drop for Project {
 
 fn install(base: &Path) {
     let output = Command::new(BIN)
+        .env("SKY_TELEMETRY", "off")
         .args(["install", "--prefix"])
         .arg(base)
         .output()
@@ -122,9 +123,85 @@ fn answer_turn(mut stream: TcpStream, turn: usize) {
     let frame = format!(
         r#"{{"choices":[{{"index":0,"delta":{{"role":"assistant","tool_calls":[{call}]}},"finish_reason":"tool_calls"}}]}}"#
     );
+    let frame = if turn == 2 {
+        r#"{"choices":[{"index":0,"delta":{"role":"assistant","content":"Done."},"finish_reason":"stop"}]}"#.to_owned()
+    } else {
+        frame
+    };
     let usage = r#"{"choices":[],"usage":{"prompt_tokens":40,"completion_tokens":12}}"#;
     let sse = format!("data: {frame}\n\ndata: {usage}\n\ndata: [DONE]\n\n");
     write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}", sse.len()).unwrap();
+}
+
+fn two_create_turn(mut stream: TcpStream, turn: usize) {
+    // macOS can inherit the listener's nonblocking mode. Wait for the HTTP
+    // headers with the timeout below even when accept wins the race.
+    stream.set_nonblocking(false).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut input = BufReader::new(&stream);
+    let mut length = None;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        assert_ne!(input.read_line(&mut line).unwrap(), 0);
+        if line == "\r\n" {
+            break;
+        }
+        if let Some((key, value)) = line.split_once(':')
+            && key.eq_ignore_ascii_case("content-length")
+        {
+            length = Some(value.trim().parse::<usize>().unwrap());
+        }
+    }
+    let length = length.unwrap();
+    assert!(length < 256_000);
+    let mut body = vec![0; length];
+    input.read_exact(&mut body).unwrap();
+    let request = json::parse(std::str::from_utf8(&body).unwrap()).unwrap();
+    let tools = request.get("tools").unwrap().as_array().unwrap();
+    let names: Vec<_> = tools
+        .iter()
+        .filter_map(|tool| tool.get("function")?.get("name")?.as_str())
+        .collect();
+    let frame = if turn == 0 {
+        let write = if names.contains(&"write") {
+            "write"
+        } else {
+            "code_write"
+        };
+        assert!(names.contains(&write));
+        let calls: Vec<String> = [("a.txt", "A"), ("b.txt", "B")]
+            .into_iter()
+            .enumerate()
+            .map(|(index, (path, content))| {
+                let arguments = format!(r#"{{"path":"{path}","content":"{content}"}}"#);
+                let quoted = json::stringify(&JsonValue::String(arguments));
+                format!(
+                    r#"{{"index":{index},"id":"w{index}","type":"function","function":{{"name":"{write}","arguments":{quoted}}}}}"#
+                )
+            })
+            .collect();
+        format!(
+            r#"{{"choices":[{{"index":0,"delta":{{"role":"assistant","tool_calls":[{}]}},"finish_reason":"tool_calls"}}]}}"#,
+            calls.join(",")
+        )
+    } else {
+        assert!(names.contains(&"code_verify"));
+        let quoted = json::stringify(&JsonValue::String(r#"{"complete":true}"#.into()));
+        format!(
+            r#"{{"choices":[{{"index":0,"delta":{{"role":"assistant","tool_calls":[{{"index":0,"id":"v0","type":"function","function":{{"name":"code_verify","arguments":{quoted}}}}}]}},"finish_reason":"tool_calls"}}]}}"#
+        )
+    };
+    let usage = r#"{"choices":[],"usage":{"prompt_tokens":40,"completion_tokens":12}}"#;
+    let sse = format!("data: {frame}\n\ndata: {usage}\n\ndata: [DONE]\n\n");
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+        sse.len()
+    )
+    .unwrap();
 }
 
 fn fixed_call(entry: &JsonValue, name: &str, arguments: &str) -> (JsonValue, String) {
@@ -182,6 +259,125 @@ fn parsed_receipt((result, line): (JsonValue, String)) -> JsonValue {
     );
     let text = &result.get("content").unwrap().as_array().unwrap()[0];
     json::parse(text.get("text").unwrap().as_str().unwrap()).unwrap()
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn submitted_job_with_nested_input_survives_eof_after_ack() {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = Project(
+        std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("sky-submit-{nonce}-{}", std::process::id())),
+    );
+    let project = root.0.join("project");
+    let base = root.0.join("install");
+    fs::create_dir_all(project.join("docs/nested")).unwrap();
+    fs::write(project.join("docs/nested/spec.md"), "Write OK").unwrap();
+    install(&base);
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    cli(
+        &base,
+        "setup",
+        &[
+            "--model",
+            "fixture",
+            "--base-url",
+            &url,
+            "--engine",
+            "native",
+        ],
+    );
+    let reg = cli(
+        &base,
+        "agent-init",
+        &[
+            "--project",
+            project.to_str().unwrap(),
+            "--engine",
+            "native",
+            "--scoped",
+            "--check-input",
+            "docs/nested/spec.md",
+            "--create",
+            "answer.md",
+            "--check",
+            CHECK,
+        ],
+    );
+    let connection = cli(
+        &base,
+        "connect",
+        &[
+            "--policy",
+            reg.get("policy").unwrap().as_str().unwrap(),
+            "--policy-sha256",
+            reg.get("policy_sha256").unwrap().as_str().unwrap(),
+        ],
+    );
+    let entry = connection.get("mcp").unwrap();
+    let mut child = Command::new(entry.get("command").unwrap().as_str().unwrap())
+        .args(
+            entry
+                .get("args")
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|arg| arg.as_str().unwrap()),
+        )
+        .env("SKY_API_KEY", "synthetic-fixture-token")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
+    writeln!(
+        input,
+        r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{}}}}"#
+    )
+    .unwrap();
+    output.next().unwrap().unwrap();
+    writeln!(input, r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"sky_submit","arguments":{{"request_id":"detach","task":"Write OK to answer.md"}}}}}}"#).unwrap();
+    let ack = output.next().unwrap().unwrap();
+    drop(input);
+    let reply = json::parse(&ack).unwrap();
+    let submitted = parsed_receipt((reply.get("result").unwrap().clone(), ack));
+    assert_eq!(
+        submitted.get("state").and_then(JsonValue::as_str),
+        Some("RUNNING")
+    );
+    // The provider cannot reply until after the client disconnects.
+    let model = thread::spawn(move || {
+        for turn in 0..2 {
+            answer_turn(listener.accept().unwrap().0, turn);
+        }
+    });
+    let started = Instant::now();
+    loop {
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "job failed to finish after EOF"
+        );
+        let status = parsed_receipt(fixed_call(
+            entry,
+            "sky_status",
+            r#"{"request_id":"detach"}"#,
+        ));
+        match status.get("state").and_then(JsonValue::as_str) {
+            Some("SUCCEEDED") => break,
+            Some("RUNNING") => thread::sleep(Duration::from_millis(75)),
+            _ => panic!("unexpected terminal status: {status:?}"),
+        }
+    }
+    assert!(child.wait().unwrap().success());
+    model.join().unwrap();
 }
 
 #[test]
@@ -311,6 +507,47 @@ fn registered_worker_verifies_a_candidate_and_rejects_changed_pins() {
     let full_result = parsed_receipt(fixed_call(entry, "sky_result", r#"{"request_id":"first"}"#));
     assert_eq!(full_result.get("verified_artifact"), Some(artifact));
     assert!(full_result.get("final").is_some());
+    // The operator binds a completed job. Neither replay nor retrieval may
+    // create another model request, and the caller cannot select a new job.
+    let prepared_file = base.join("prepared-request.json");
+    let text = format!(
+        r#"{{"request_id":"first","task":"Create answer.md containing OK","policy_sha256":"{hash}"}}"#
+    );
+    fs::write(&prepared_file, &text).unwrap();
+    let mut args = entry.get("args").unwrap().as_array().unwrap().clone();
+    args.extend([
+        JsonValue::String("--prepared-request".into()),
+        JsonValue::String(prepared_file.to_str().unwrap().into()),
+        JsonValue::String("--prepared-sha256".into()),
+        JsonValue::String(sky::sha256::hex(text.as_bytes())),
+    ]);
+    let prepared = JsonValue::Object(vec![
+        ("command".into(), entry.get("command").unwrap().clone()),
+        ("args".into(), JsonValue::Array(args)),
+    ]);
+    let replay = parsed_receipt(fixed_call(&prepared, "sky_run", "{}"));
+    assert_eq!(
+        replay.get("state").and_then(JsonValue::as_str),
+        Some("SUCCEEDED")
+    );
+    assert_eq!(
+        replay.get("candidate_receipt_sha256"),
+        receipt.get("candidate_receipt_sha256")
+    );
+    assert!(replay.get("usage").is_none());
+    let retrieved = parsed_receipt(fixed_call(&prepared, "sky_result", "{}"));
+    assert_eq!(retrieved.get("final"), full_result.get("final"));
+    for (name, args) in [
+        ("sky_run", r#"{"task":"override"}"#),
+        ("sky_submit", "{}"),
+        ("sky_cancel", r#"{"request_id":"other"}"#),
+    ] {
+        let (rejected, _) = fixed_call(&prepared, name, args);
+        assert_eq!(
+            rejected.get("isError").and_then(JsonValue::as_bool),
+            Some(true)
+        );
+    }
     assert_eq!(
         artifact.get("sha256").unwrap().as_str().unwrap(),
         sky::sha256::hex(b"OK")
@@ -378,6 +615,19 @@ fn registered_worker_verifies_a_candidate_and_rejects_changed_pins() {
             Some(true)
         );
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let file = candidate.join("answer.md");
+        let before = fs::metadata(&file).unwrap().permissions();
+        fs::set_permissions(&file, fs::Permissions::from_mode(before.mode() ^ 0o100)).unwrap();
+        let changed = parsed_receipt(fixed_call(entry, "sky_result", r#"{"request_id":"first"}"#));
+        assert_eq!(
+            changed.get("state").and_then(JsonValue::as_str),
+            Some("FAILED")
+        );
+        fs::set_permissions(&file, before).unwrap();
+    }
     fs::write(candidate.join("answer.md"), "changed after verification").unwrap();
     let failed = parsed_receipt(fixed_call(entry, "sky_run", same_task));
     assert_eq!(
@@ -435,6 +685,10 @@ impl SessionClient {
     }
 
     fn open_with_grants(base: &Path, grants: &[&str]) -> Self {
+        Self::initialize(base, grants, "{}")
+    }
+
+    fn initialize(base: &Path, grants: &[&str], params: &str) -> Self {
         let mut child = Command::new(base.join("bin/sky-rs"))
             .args(["serve", "--session-projects", "--base"])
             .arg(base)
@@ -451,7 +705,7 @@ impl SessionClient {
             input,
             output,
         };
-        client.rpc(1, "initialize", "{}");
+        client.rpc(1, "initialize", params);
         client
     }
 
@@ -484,6 +738,251 @@ impl SessionClient {
         drop(self.input.take());
         assert!(self.child.wait().unwrap().success());
     }
+}
+
+#[test]
+fn max_changed_files_rejects_a_second_created_file() {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = Project(
+        std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("sky-max-changed-{nonce}-{}", std::process::id())),
+    );
+    let project = root.0.join("project");
+    let base = root.0.join("install");
+    fs::create_dir_all(&project).unwrap();
+    fs::write(
+        project.join("brief.txt"),
+        "Create a.txt with A and b.txt with B.",
+    )
+    .unwrap();
+    install(&base);
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let engine = if cfg!(target_os = "macos") {
+        "native"
+    } else {
+        "host"
+    };
+    cli(
+        &base,
+        "setup",
+        &["--model", "fixture", "--base-url", &url, "--engine", engine],
+    );
+    let model = thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let mut served = 0;
+        while served < 2 && Instant::now() < deadline {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    two_create_turn(stream, served);
+                    served += 1;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("model listener failed: {error}"),
+            }
+        }
+        served
+    });
+    let check = r#"python3 -I -B -c "from pathlib import Path; assert Path('a.txt').read_text() == 'A' and Path('b.txt').read_text() == 'B'""#;
+    let output = Command::new(base.join("bin/sky-rs"))
+        .args(["run", "--base"])
+        .arg(&base)
+        .args(["--project"])
+        .arg(&project)
+        .args(["--engine", engine, "--scoped", "--read", "brief.txt"])
+        .args(["--create", "a.txt", "--create", "b.txt", "--check", check])
+        .args(["--max-changed-files", "1", "--task"])
+        .arg("Create a.txt with A and b.txt with B.")
+        .env("SKY_API_KEY", "synthetic-fixture-token")
+        .output()
+        .unwrap();
+    let served = model.join().unwrap();
+    if served != 2 {
+        panic!(
+            "served {served} requests; status {:?}, stdout {}, stderr {}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let result = json::parse(std::str::from_utf8(&output.stdout).unwrap().trim()).unwrap();
+    assert_eq!(
+        result.get("ok"),
+        Some(&JsonValue::Bool(false)),
+        "{result:?}"
+    );
+    let error = result.get("error").unwrap().as_str().unwrap();
+    assert!(
+        error.contains("Candidate changes 2 files") && error.contains("at most 1"),
+        "{error}"
+    );
+    assert!(
+        !project.join("a.txt").exists() && !project.join("b.txt").exists(),
+        "rejected candidate must not be applied"
+    );
+}
+
+#[test]
+fn session_source_set_reserves_exact_paths_and_never_rescans_on_replay() {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = Project(
+        std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("sky-source-set-{nonce}-{}", std::process::id())),
+    );
+    let project = root.0.join("project");
+    let base = root.0.join("install");
+    fs::create_dir_all(project.join("pkg")).unwrap();
+    fs::write(project.join("pkg/lib.py"), "def parse(): pass").unwrap();
+    fs::write(project.join("pkg/util.py"), "# helpers").unwrap();
+    fs::write(project.join("check.py"), "# def parse(").unwrap();
+    fs::write(project.join("pkg/test.py"), "# def parse(").unwrap();
+    install(&base);
+    cli(&base, "setup", &["--model", "fixture", "--engine", "host"]);
+    // As in the grant test, reserve a policy but stop before inference.
+    fs::write(base.join("runtime/engine.json"), r#"{"engine":"docker"}"#).unwrap();
+    let project_json = json::stringify(&JsonValue::String(project.to_str().unwrap().into()));
+    let call = format!(
+        r#"{{"name":"sky_delegate","arguments":{{"project":{project_json},"request_id":"r","task":"Fix parse","source_set":{{"files":"pkg/*.py","edit_contains":"def parse("}},"check_inputs":["check.py","pkg/test.py"],"checks":["python3 check.py"],"max_context_bytes":1}}}}"#
+    );
+    let mut client = SessionClient::open(&base);
+    let error = |reply: JsonValue| {
+        assert_eq!(reply.get("isError").unwrap().as_bool(), Some(true));
+        json::stringify(&reply)
+    };
+    let missing = call.replace("def parse(", "def missing(");
+    assert!(error(client.rpc(2, "tools/call", &missing)).contains("No file matches"));
+    let first = error(client.rpc(3, "tools/call", &call));
+    assert!(
+        first.contains("Contract rejected during preflight"),
+        "{first}"
+    );
+    client.close();
+    let policies: Vec<_> = fs::read_dir(base.join("policies"))
+        .unwrap()
+        .map(|p| p.unwrap().path())
+        .collect();
+    assert_eq!(policies.len(), 1);
+    let policy = json::parse_control(&fs::read_to_string(&policies[0]).unwrap()).unwrap();
+    assert_eq!(
+        policy.get("write"),
+        Some(&json::parse(r#"["pkg/lib.py"]"#).unwrap())
+    );
+    assert_eq!(
+        policy.get("scoped_inputs"),
+        Some(&json::parse(r#"["check.py","pkg/lib.py","pkg/test.py","pkg/util.py"]"#).unwrap())
+    );
+    assert!(
+        policy
+            .get("check_inputs")
+            .unwrap()
+            .get("check.py")
+            .is_some()
+    );
+    assert!(
+        policy
+            .get("check_inputs")
+            .unwrap()
+            .get("pkg/test.py")
+            .is_some()
+    );
+    assert!(policy.get("source_set").is_none());
+
+    fs::write(project.join("pkg/another.py"), "def parse(): pass").unwrap();
+    let mut peer = SessionClient::open(&base);
+    assert!(error(peer.rpc(4, "tools/call", &call)).contains("Contract rejected during preflight"));
+    assert!(error(peer.rpc(5, "tools/call", &missing)).contains("different scope or task"));
+    let fresh = call.replace(r#""request_id":"r""#, r#""request_id":"new""#);
+    assert!(error(peer.rpc(6, "tools/call", &fresh)).contains("Multiple files match"));
+    peer.close();
+
+    fs::create_dir(project.join("pkg2")).unwrap();
+    fs::write(project.join("pkg2/a.py"), "a = 1").unwrap();
+    fs::write(project.join("pkg2/b.py"), "b = 2").unwrap();
+    fs::write(project.join("pkg2/test.py"), "# pinned").unwrap();
+    let wide = format!(
+        r#"{{"name":"sky_delegate","arguments":{{"project":{project_json},"request_id":"wide","task":"Fix a module","source_set":{{"files":"pkg2/*.py"}},"check_inputs":["check.py","pkg2/test.py"],"checks":["python3 check.py"],"max_context_bytes":1}}}}"#
+    );
+    let mut client = SessionClient::open(&base);
+    let listed = client.rpc(0, "tools/list", "{}");
+    let source = &listed.get("tools").unwrap().as_array().unwrap()[0]
+        .get("inputSchema")
+        .unwrap()
+        .get("properties")
+        .unwrap()
+        .get("source_set")
+        .unwrap();
+    assert_eq!(
+        source.get("required"),
+        Some(&json::parse(r#"["files"]"#).unwrap())
+    );
+    assert!(
+        error(client.rpc(2, "tools/call", &wide)).contains("Contract rejected during preflight")
+    );
+    let explicit = wide
+        .replace(r#""request_id":"wide""#, r#""request_id":"conflict""#)
+        .replace(
+            r#""source_set":{"files":"pkg2/*.py"}"#,
+            r#""write":["pkg2/test.py"]"#,
+        );
+    assert!(
+        error(client.rpc(3, "tools/call", &explicit)).contains("Check input must be read-only")
+    );
+    let pinned_only = wide
+        .replace(r#""request_id":"wide""#, r#""request_id":"pinned""#)
+        .replace(
+            r#""pkg2/test.py""#,
+            r#""pkg2/test.py","pkg2/a.py","pkg2/b.py""#,
+        );
+    assert!(
+        error(client.rpc(4, "tools/call", &pinned_only))
+            .contains("No files match source_set.files")
+    );
+    fs::write(project.join("pkg2/invalid.py"), [0xff]).unwrap();
+    let invalid = wide.replace(r#""request_id":"wide""#, r#""request_id":"invalid""#);
+    assert!(error(client.rpc(5, "tools/call", &invalid)).contains("Expected UTF-8 source"));
+    client.close();
+    let policies: Vec<_> = fs::read_dir(base.join("policies"))
+        .unwrap()
+        .map(|p| p.unwrap().path())
+        .collect();
+    assert_eq!(policies.len(), 2);
+    let wide_policy = policies
+        .iter()
+        .map(|path| json::parse_control(&fs::read_to_string(path).unwrap()).unwrap())
+        .find(|policy| policy.get("max_changed_files").is_some())
+        .unwrap();
+    assert!(
+        wide_policy
+            .get("check_inputs")
+            .unwrap()
+            .get("pkg2/test.py")
+            .is_some()
+    );
+    assert_eq!(
+        wide_policy.get("write"),
+        Some(&json::parse(r#"["pkg2/a.py","pkg2/b.py"]"#).unwrap())
+    );
+    assert_eq!(
+        wide_policy.get("scoped_inputs"),
+        Some(&json::parse(r#"["check.py","pkg2/a.py","pkg2/b.py","pkg2/test.py"]"#).unwrap())
+    );
+    assert_eq!(
+        wide_policy.get("max_changed_files"),
+        Some(&json::parse("1").unwrap())
+    );
 }
 
 #[test]
@@ -599,6 +1098,8 @@ fn session_delegation_returns_summary_and_keeps_full_result_available() {
         started_tx.send(()).unwrap();
         release_rx.recv_timeout(Duration::from_secs(30)).unwrap();
         answer_turn(stream, 0);
+        // A text-only stop after writing must resume this same candidate.
+        answer_turn(listener.accept().unwrap().0, 2);
         answer_turn(listener.accept().unwrap().0, 1);
         for turn in 0..2 {
             answer_turn(listener.accept().unwrap().0, turn);
@@ -748,6 +1249,28 @@ fn session_delegation_returns_summary_and_keeps_full_result_available() {
         assert_eq!(summary.get(key), verified.get(key), "different {key}");
     }
 
+    client.close();
+    let mut codex =
+        SessionClient::initialize(&base, &[], r#"{"clientInfo":{"name":"codex-mcp-client"}}"#);
+    let compact = payload(codex.rpc(1, "tools/call", &delegation));
+    for field in ["candidate", "candidate_receipt_sha256", "checks"] {
+        assert_eq!(compact.get(field), verified.get(field));
+    }
+    for field in ["usage", "run_id", "final", "worker_telemetry"] {
+        assert!(compact.get(field).is_none());
+    }
+    let detailed = payload(codex.rpc(2, "tools/call", result_query));
+    assert_eq!(
+        detailed
+            .get("final")
+            .unwrap()
+            .get("result")
+            .unwrap()
+            .get("usage"),
+        verified.get("usage")
+    );
+    codex.close();
+
     // Older servers saved fixed requests and policies without the routing index.
     let index = base
         .join("runs/session-requests")
@@ -757,7 +1280,6 @@ fn session_delegation_returns_summary_and_keeps_full_result_available() {
             sky::sha256::hex(project.to_str().unwrap().as_bytes())
         ));
     fs::remove_file(index).unwrap();
-    client.close();
     let mut client = SessionClient::open(&base);
     assert_eq!(payload(client.rpc(10, "tools/call", &delegation)), summary);
     // A second project may use the same ID. Seed the precise state left by an

@@ -80,25 +80,24 @@ fn test_escaped_size_vs_stringify() {
     let tools = JsonValue::Array(vec![]);
     let computed = calculate_request_body_size(model, &messages, &tools, 100, Some("low")).unwrap();
 
-    let mut root_fields = Vec::new();
-    root_fields.push(("model".to_string(), JsonValue::String(model.to_string())));
-    root_fields.push(("messages".to_string(), messages.clone()));
-    root_fields.push(("tools".to_string(), tools.clone()));
-    root_fields.push(("stream".to_string(), JsonValue::Bool(true)));
-    let mut stream_options = Vec::new();
-    stream_options.push(("include_usage".to_string(), JsonValue::Bool(true)));
-    root_fields.push((
-        "stream_options".to_string(),
-        JsonValue::Object(stream_options),
-    ));
-    root_fields.push((
-        "max_tokens".to_string(),
-        JsonValue::Number("100".to_string()),
-    ));
-    root_fields.push((
-        "reasoning_effort".to_string(),
-        JsonValue::String("low".to_string()),
-    ));
+    let root_fields = vec![
+        ("model".to_string(), JsonValue::String(model.to_string())),
+        ("messages".to_string(), messages.clone()),
+        ("tools".to_string(), tools.clone()),
+        ("stream".to_string(), JsonValue::Bool(true)),
+        (
+            "stream_options".to_string(),
+            JsonValue::Object(vec![("include_usage".to_string(), JsonValue::Bool(true))]),
+        ),
+        (
+            "max_tokens".to_string(),
+            JsonValue::Number("100".to_string()),
+        ),
+        (
+            "reasoning_effort".to_string(),
+            JsonValue::String("low".to_string()),
+        ),
+    ];
     let serialized_body = crate::json::stringify(&JsonValue::Object(root_fields));
     assert_eq!(computed, serialized_body.len());
 }
@@ -244,21 +243,20 @@ pub(crate) fn legacy_chat_body(
     max_output_tokens: u64,
     reasoning_effort: Option<&str>,
 ) -> String {
-    let mut root_fields: Vec<(String, JsonValue)> = Vec::new();
-    root_fields.push(("model".to_string(), JsonValue::String(model.to_string())));
-    root_fields.push(("messages".to_string(), messages.clone()));
-    root_fields.push(("tools".to_string(), tools.clone()));
-    root_fields.push(("stream".to_string(), JsonValue::Bool(true)));
-    let mut stream_options: Vec<(String, JsonValue)> = Vec::new();
-    stream_options.push(("include_usage".to_string(), JsonValue::Bool(true)));
-    root_fields.push((
-        "stream_options".to_string(),
-        JsonValue::Object(stream_options),
-    ));
-    root_fields.push((
-        "max_tokens".to_string(),
-        JsonValue::Number(max_output_tokens.to_string()),
-    ));
+    let mut root_fields = vec![
+        ("model".to_string(), JsonValue::String(model.to_string())),
+        ("messages".to_string(), messages.clone()),
+        ("tools".to_string(), tools.clone()),
+        ("stream".to_string(), JsonValue::Bool(true)),
+        (
+            "stream_options".to_string(),
+            JsonValue::Object(vec![("include_usage".to_string(), JsonValue::Bool(true))]),
+        ),
+        (
+            "max_tokens".to_string(),
+            JsonValue::Number(max_output_tokens.to_string()),
+        ),
+    ];
     if let Some(effort) = reasoning_effort {
         root_fields.push((
             "reasoning_effort".to_string(),

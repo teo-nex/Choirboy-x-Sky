@@ -5,25 +5,26 @@
 //! Linux ABI and descriptor-relative, no-symlink absolute path opening.
 //! No Linux O_NOFOLLOW_ANY equivalent is assumed: every ancestor is opened
 //! independently with O_DIRECTORY | O_NOFOLLOW, from a pinned `/` descriptor.
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 compile_error!(
-    "The v351 Linux ABI backend is qualified only for x86_64; other Linux architectures require explicit ABI validation."
+    "The v351 Linux ABI backend is qualified only for x86_64 and aarch64; other Linux architectures require explicit ABI validation."
 );
 
+use rustix::fs::OFlags;
 use std::ffi::{CStr, CString, c_char, c_int};
 use std::fs::File;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
 use std::path::{Component, Path};
 
-pub(crate) const O_RDONLY: c_int = 0;
-pub(crate) const O_RDWR: c_int = 2;
-pub(crate) const O_NONBLOCK: c_int = 0o4000;
-pub(crate) const O_CREAT: c_int = 0o100;
-pub(crate) const O_EXCL: c_int = 0o200;
-pub(crate) const O_DIRECTORY: c_int = 0o200000;
-pub(crate) const O_NOFOLLOW: c_int = 0o400000;
-pub(crate) const O_CLOEXEC: c_int = 0o2000000;
+pub(crate) const O_RDONLY: c_int = OFlags::RDONLY.bits() as c_int;
+pub(crate) const O_RDWR: c_int = OFlags::RDWR.bits() as c_int;
+pub(crate) const O_NONBLOCK: c_int = OFlags::NONBLOCK.bits() as c_int;
+pub(crate) const O_CREAT: c_int = OFlags::CREATE.bits() as c_int;
+pub(crate) const O_EXCL: c_int = OFlags::EXCL.bits() as c_int;
+pub(crate) const O_DIRECTORY: c_int = OFlags::DIRECTORY.bits() as c_int;
+pub(crate) const O_NOFOLLOW: c_int = OFlags::NOFOLLOW.bits() as c_int;
+pub(crate) const O_CLOEXEC: c_int = OFlags::CLOEXEC.bits() as c_int;
 pub(crate) const ENOENT: i32 = 2;
 pub(crate) const RENAME_EXCL: c_int = 4;
 pub(crate) const RENAME_EXCL4: c_int = 4;
@@ -35,13 +36,6 @@ unsafe extern "C" {
     pub(crate) fn openat(fd: c_int, path: *const c_char, flags: c_int, ...) -> c_int;
     pub(crate) fn unlinkat(fd: c_int, path: *const c_char, flags: c_int) -> c_int;
     pub(crate) fn fchmod(fd: c_int, mode: u32) -> c_int;
-    fn renameat2(
-        fromfd: c_int,
-        from: *const c_char,
-        tofd: c_int,
-        to: *const c_char,
-        flags: u32,
-    ) -> c_int;
     fn __errno_location() -> *mut c_int;
 }
 
@@ -116,9 +110,11 @@ pub(crate) unsafe fn renameatx_np(
     to: *const c_char,
     flags: c_int,
 ) -> c_int {
+    use rustix::fs::{RenameFlags, renameat_with};
+    use std::os::fd::BorrowedFd;
     let linux_flags = match flags {
-        RENAME_EXCL4 => 1,
-        RENAME_SWAP2 => 2,
+        RENAME_EXCL4 => RenameFlags::NOREPLACE,
+        RENAME_SWAP2 => RenameFlags::EXCHANGE,
         _ => {
             unsafe {
                 *__errno_location() = 22;
@@ -126,5 +122,22 @@ pub(crate) unsafe fn renameatx_np(
             return -1;
         }
     };
-    unsafe { renameat2(fromfd, from, tofd, to, linux_flags) }
+    // musl need not export renameat2. Keep the same atomic syscall via rustix.
+    // Callers hold both directory Files and both CStrings through the call.
+    let result = unsafe {
+        renameat_with(
+            BorrowedFd::borrow_raw(fromfd),
+            CStr::from_ptr(from),
+            BorrowedFd::borrow_raw(tofd),
+            CStr::from_ptr(to),
+            linux_flags,
+        )
+    };
+    match result {
+        Ok(()) => 0,
+        Err(error) => {
+            unsafe { *__errno_location() = error.raw_os_error() };
+            -1
+        }
+    }
 }

@@ -374,8 +374,9 @@ fn mutate(
         CheckedMutation::Create(bytes) => {
             // Recreating a selected original must preserve its sealed mode,
             // just like replacement. Delivery rejects metadata-only changes.
-            // Genuinely new outputs retain the private 0600 default.
-            let mode = original.as_ref().map_or(0o600, |snapshot| snapshot.mode);
+            let mode = original
+                .as_ref()
+                .map_or(session.new_file_mode, |snapshot| snapshot.mode);
             match session.state.source.create(&path, &bytes, mode) {
                 Ok(snap) => Some(snap.sha256),
                 Err(_) => {

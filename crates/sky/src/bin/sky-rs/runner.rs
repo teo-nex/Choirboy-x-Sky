@@ -26,6 +26,7 @@ use super::{Opts, VERSION};
 const MAX_RUN_SECONDS: u64 = 630;
 
 mod acceptance;
+mod external;
 mod finish;
 mod inputs;
 mod preflight;
@@ -52,20 +53,25 @@ struct Plan {
     base: PathBuf,
     project: PathBuf,
     engine: Engine,
+    oci_profile: PathBuf,
+    check_image: Option<String>,
     config: config::ConfigFile,
     commands: Vec<Vec<String>>,
     selection: Selection,
     scope: selection::Scope,
     baselines: BTreeMap<String, String>,
+    check_only: BTreeSet<String>,
     task_text: String,
     goal: String,
     timeout: u64,
     max_context_bytes: u64,
+    max_changed_files: Option<usize>,
 }
 
 enum Route {
+    Antigravity,
     Relay,
-    Provider(config::ConfigFile, Option<Bridge>),
+    Provider(Box<config::ConfigFile>, Option<Bridge>),
 }
 
 struct Run<'a> {
@@ -77,6 +83,7 @@ struct Run<'a> {
     trace: PathBuf,
     check_backend: &'static str,
     cancel_path: Option<PathBuf>,
+    telemetry_ticket: Option<String>,
 }
 
 pub fn run(base: &Path, opts: &Opts) -> Result<(JsonValue, i32), String> {
@@ -88,15 +95,17 @@ pub fn run(base: &Path, opts: &Opts) -> Result<(JsonValue, i32), String> {
     let plan = Plan::prepare(base, opts)?;
     // Resolve credentials before run_start. From run_start onward every error
     // must leave a terminal result, including errors during snapshot and seal.
-    let route = if opts.flag("stdio") {
+    let route = if plan.config.provider_name == "antigravity" {
+        Route::Antigravity
+    } else if opts.flag("stdio") {
         Route::Relay
     } else {
         let (worker, bridge) = plan.config.worker_route(&plan.base)?;
-        Route::Provider(worker, bridge)
+        Route::Provider(Box::new(worker), bridge)
     };
     let active = Run::start(plan, opts, started)?;
     let outcome = active.execute(route);
-    match outcome {
+    let delivered = match outcome {
         Ok((result, code)) => {
             // The run is committed. A disconnected reader must not rewrite its evidence
             // as a failed execution, or trigger a second run_done event.
@@ -109,22 +118,30 @@ pub fn run(base: &Path, opts: &Opts) -> Result<(JsonValue, i32), String> {
             // improves on Python: once run_start exists, a fallible exit still
             // writes the same terminal RESULT.json/run_done shape before the
             // caller receives the error.
-            if let Err(terminal) = write_terminal_failure(
+            let result = terminal_failure_result(
                 &active.run,
-                &active.trace,
                 &active.plan.config,
                 active.check_backend,
+                active.plan.check_image.as_deref(),
                 started,
                 &error,
-                opts.flag("stdio"),
-            ) {
+            );
+            if let Err(terminal) =
+                write_terminal_failure(&active.run, &active.trace, &result, opts.flag("stdio"))
+            {
                 return Err(format!(
                     "{error}; terminal evidence could not be written: {terminal}"
                 ));
             }
             Err(error)
         }
-    }
+    };
+    super::telemetry::schedule(
+        &active.plan.base,
+        &active.run,
+        active.telemetry_ticket.as_deref(),
+    );
+    delivered
 }
 
 impl<'a> Run<'a> {
@@ -151,19 +168,23 @@ impl<'a> Run<'a> {
             "sky: using model {} (provider: {}, source: {})",
             config.model, config.provider_name, config.model_source
         ));
-        run_event(
-            &trace,
-            "run_start",
-            vec![
-                ("version", s(VERSION)),
-                ("check_backend", s(check_backend)),
-                ("apply_requested", JsonValue::Bool(opts.flag("apply"))),
-                ("checks", n(commands.len() as u64)),
-                ("model", s(&config.model)),
-                ("model_provider", s(&config.provider_name)),
-                ("model_source", s(config.model_source)),
-            ],
-        );
+        let mut start_fields = vec![
+            ("version", s(VERSION)),
+            ("check_backend", s(check_backend)),
+            ("apply_requested", JsonValue::Bool(opts.flag("apply"))),
+            ("checks", n(commands.len() as u64)),
+            ("model", s(&config.model)),
+            ("model_provider", s(&config.provider_name)),
+            ("model_source", s(config.model_source)),
+        ];
+        if let Some(image_id) = &plan.check_image {
+            start_fields.push(("check_image", s(image_id)));
+        }
+        let telemetry_ticket = super::telemetry::start(base, &run);
+        if let Some(ticket) = &telemetry_ticket {
+            start_fields.push(("usage_ticket", s(ticket)));
+        }
+        run_event(&trace, "run_start", start_fields);
         let cancel_path = opts
             .one("cancel-file")
             .map(PathBuf::from)
@@ -178,6 +199,7 @@ impl<'a> Run<'a> {
             trace,
             check_backend,
             cancel_path,
+            telemetry_ticket,
         })
     }
     fn deadline(&self) -> Instant {
@@ -189,8 +211,11 @@ impl<'a> Run<'a> {
         if let Some(failure) = self.preflight(&docs)? {
             return Ok(failure);
         }
-        let exit = self.launch(route)?;
-        self.finish(&docs, &self.response(), exit)
+        if matches!(route, Route::Antigravity) {
+            return self.execute_antigravity(&docs);
+        }
+        let exit = self.launch(route, None)?;
+        self.finish(&docs, &self.response(), exit, None)
     }
 }
 fn new_run_id() -> Result<String, String> {

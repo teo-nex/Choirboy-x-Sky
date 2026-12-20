@@ -1,9 +1,12 @@
 //! Safe, idempotent registration of a stdio MCP server in a Codex profile.
-use super::{Opts, config, install, util};
+use super::{Opts, config, info_hook, info_skill, install, util};
 use sky::json::JsonValue;
 use toml_edit::{DocumentMut, Item, TableLike};
 const MAX_CONFIG_BYTES: usize = 1_048_576;
 use std::path::{Path, PathBuf};
+
+#[path = "codex_wait.rs"]
+mod codex_wait;
 
 pub struct Registration {
     pub command: String,
@@ -115,6 +118,16 @@ impl NativeClient {
     }
 }
 
+// Codex starts stdio servers with a filtered environment. Forward only
+// names so opt-outs in the launching environment also reach the server.
+pub(super) fn forward_privacy_flags(env: &mut Vec<String>) {
+    for name in ["DO_NOT_TRACK", "SKY_TELEMETRY"] {
+        if !env.iter().any(|key| key == name) {
+            env.push(name.into());
+        }
+    }
+}
+
 impl Registration {
     pub fn json(&self) -> JsonValue {
         let mut out = util::obj(vec![
@@ -158,11 +171,7 @@ pub fn policy_entry(
             "--policy-sha256".into(),
             policy_sha256.into(),
         ],
-        env_vars: if cfg.chatgpt {
-            Vec::new()
-        } else {
-            vec![cfg.api_key_env]
-        },
+        env_vars: cfg.client_env(),
         startup_timeout_sec: 20,
         tool_timeout_sec: sky::mcp_server::TERMINAL_TOOL_TIMEOUT_SECONDS as i64,
         enabled_tools: None,
@@ -172,14 +181,7 @@ pub fn policy_entry(
 pub fn entry(base: &Path) -> Result<Registration, String> {
     let cfg = config::load(base)?;
     install::verify(base)?;
-    session_entry(
-        base,
-        if cfg.chatgpt {
-            Vec::new()
-        } else {
-            vec![cfg.api_key_env]
-        },
-    )
+    session_entry(base, cfg.client_env())
 }
 
 fn session_entry(base: &Path, env_vars: Vec<String>) -> Result<Registration, String> {
@@ -276,7 +278,7 @@ fn matches_entry(current: &Item, wanted: &dyn TableLike) -> bool {
 
 pub const RECORD_DIR: &str = "codex-registrations";
 
-fn profile_path() -> Result<PathBuf, String> {
+pub(super) fn profile_path() -> Result<PathBuf, String> {
     let home = std::env::var_os("CODEX_HOME")
         .map(PathBuf::from)
         .or_else(|| {
@@ -300,36 +302,48 @@ fn record_profile(
     path: &Path,
     env_vars: &[String],
     created: bool,
+    wait_origin: Option<&str>,
+    old: Option<(JsonValue, String)>,
 ) -> Result<(), String> {
     let folder = base.join(RECORD_DIR);
     util::ensure_dir(&folder, 0o700)?;
     let dest = folder.join(record_name(path)?);
-    let old = util::read_operator_file(&dest, MAX_CONFIG_BYTES)?;
     let mut created = created;
-    if let Some((bytes, _)) = &old {
-        let record = util::parse_json(
-            std::str::from_utf8(bytes).map_err(|_| "Invalid Codex registration receipt")?,
-        )?;
-        if util::get_str(&record, "path") != path.to_str() {
+    let mut wait_origin = wait_origin.map(str::to_owned);
+    if let Some((record, _)) = &old {
+        if util::get_str(record, "path") != path.to_str() {
             return Err("Mismatched Codex registration receipt".into());
         }
         created = record
             .get("created")
             .and_then(JsonValue::as_bool)
             .ok_or("Invalid Codex receipt")?;
-        if record.get("env_vars") == Some(&util::strings(env_vars)) {
+        let previous = util::get_str(record, "wait_origin");
+        wait_origin = wait_origin.or_else(|| previous.map(str::to_owned));
+        if wait_origin.as_deref() == previous
+            && record.get("env_vars") == Some(&util::strings(env_vars))
+        {
             return Ok(());
         }
     }
-    let record = util::obj(vec![
+    let mut record = util::obj(vec![
         (
             "path",
             util::s(path.to_str().ok_or("Invalid Codex config path")?),
         ),
         ("env_vars", util::strings(env_vars)),
         ("created", JsonValue::Bool(created)),
+        (
+            "wait_origin",
+            wait_origin.map(util::s).unwrap_or(JsonValue::Null),
+        ),
     ]);
-    let hash = old.as_ref().map(|(bytes, _)| sky::sha256::hex(bytes));
+    for key in [info_skill::KEY, info_hook::KEY] {
+        if let Some(value) = old.as_ref().and_then(|(r, _)| r.get(key)) {
+            util::set_field(&mut record, key, value.clone());
+        }
+    }
+    let hash = old.map(|(_, hash)| hash);
     util::write_operator_file(
         &dest,
         record.to_string().as_bytes(),
@@ -344,7 +358,7 @@ fn configure_profile(
     path: &Path,
     addition: &str,
     env_vars: &[String],
-) -> Result<(), String> {
+) -> Result<(JsonValue, JsonValue), String> {
     let home = path.parent().ok_or("Missing Codex home")?;
     util::ensure_dir(home, 0o700)?;
     // Store a normalized path so uninstall works with another CODEX_HOME.
@@ -357,16 +371,32 @@ fn configure_profile(
         .as_ref()
         .map(|(bytes, _)| bytes.as_slice())
         .unwrap_or_default();
-    let mut doc = parse(std::str::from_utf8(original).map_err(|_| "Invalid Codex configuration")?)?;
+    let text = std::str::from_utf8(original).map_err(|_| "Invalid Codex configuration")?;
+    let mut doc = parse(text)?;
+    let receipt_file = base.join(RECORD_DIR).join(record_name(&path)?);
+    let receipt = util::read_operator_file(&receipt_file, MAX_CONFIG_BYTES)?;
+    let receipt = receipt
+        .map(|(bytes, _)| {
+            util::parse_json(
+                std::str::from_utf8(&bytes).map_err(|_| "Invalid Codex registration receipt")?,
+            )
+            .map(|r| (r, sky::sha256::hex(&bytes)))
+        })
+        .transpose()?;
+    let origin = receipt
+        .as_ref()
+        .and_then(|(r, _)| util::get_str(r, "wait_origin"));
+    let wait_origin = codex_wait::install(&mut doc, origin);
+    let managed = wait_origin.map(|_| codex_wait::render(&doc, text).into_bytes());
     let wanted_doc = parse(addition)?;
     let wanted = sky_entry(&wanted_doc)?
         .and_then(Item::as_table_like)
         .ok_or("Invalid MCP block")?;
     let update = match sky_entry(&doc)? {
-        Some(current) if matches_entry(current, wanted) => None,
+        Some(current) if matches_entry(current, wanted) => managed,
         Some(_) => return Err("Existing Sky registration differs; merge manually".into()),
         None => {
-            if let Ok(bytes) = append(original, addition) {
+            if let Ok(bytes) = append(managed.as_deref().unwrap_or(original), addition) {
                 Some(bytes)
             } else {
                 // A sealed inline mcp_servers table cannot be extended by
@@ -387,17 +417,28 @@ fn configure_profile(
     };
     // Persist the intended cleanup before publishing anything outside the
     // installation. A retry or uninstall can recover an interrupted write.
-    record_profile(base, &path, env_vars, old.is_none())?;
+    record_profile(base, &path, env_vars, old.is_none(), wait_origin, receipt)?;
     if let Some(bytes) = update {
         let expected = old.as_ref().map(|(bytes, _)| sky::sha256::hex(bytes));
         util::write_operator_file(&path, &bytes, expected.as_deref(), MAX_CONFIG_BYTES, 0o600)?;
     }
-    Ok(())
+    let skill = info_skill::register(
+        path.parent().ok_or("Missing Codex home")?,
+        &receipt_file,
+        MAX_CONFIG_BYTES,
+    );
+    let hook = if util::get_str(&skill, "status") == Some("installed") {
+        info_hook::register(base, &path, &receipt_file)
+    } else {
+        util::obj(vec![("status", util::s("skipped"))])
+    };
+    Ok((skill, hook))
 }
 
 pub fn configure(base: &Path, opts: &Opts) -> Result<JsonValue, String> {
     let base = base.canonicalize().map_err(|e| e.to_string())?;
-    let entry = entry(&base)?;
+    let mut entry = entry(&base)?;
+    forward_privacy_flags(&mut entry.env_vars);
     let addition = block(&entry)?;
     let mut result = util::obj(vec![
         ("mcp", entry.json()),
@@ -406,13 +447,15 @@ pub fn configure(base: &Path, opts: &Opts) -> Result<JsonValue, String> {
         (
             "prompt",
             util::s(sky::mcp_server::codex_terminal_call(
-                "Use sky_delegate with the current absolute project path, exact files, and acceptance checks. Review the verified candidate before applying.",
+                "Call sky_delegate once with the absolute project, scope and focused checks. Inspect the receipt and relevant diff. Expand review only for risk, gaps or requirements. Never auto-apply.",
             )),
         ),
     ]);
     if opts.flag("codex") {
         let path = profile_path()?;
-        configure_profile(&base, &path, &addition, &entry.env_vars)?;
+        let (skill, hook) = configure_profile(&base, &path, &addition, &entry.env_vars)?;
+        util::set_field(&mut result, "info_skill", skill);
+        util::set_field(&mut result, "info_hook", hook);
         util::set_field(
             &mut result,
             "configured_path",
@@ -422,9 +465,15 @@ pub fn configure(base: &Path, opts: &Opts) -> Result<JsonValue, String> {
     Ok(result)
 }
 
-fn detach_profile(path: &Path, addition: &str, created: bool) -> Result<(), String> {
+// Returning false protects the skill if another Sky installation replaced this one.
+fn detach_profile(
+    path: &Path,
+    addition: &str,
+    created: bool,
+    wait_origin: Option<&str>,
+) -> Result<bool, String> {
     let Some((bytes, _)) = util::read_operator_file(path, MAX_CONFIG_BYTES)? else {
-        return Ok(());
+        return Ok(true);
     };
     let text = std::str::from_utf8(&bytes).map_err(|_| "Invalid Codex configuration")?;
     let mut doc = parse(text)?;
@@ -432,22 +481,28 @@ fn detach_profile(path: &Path, addition: &str, created: bool) -> Result<(), Stri
     let wanted = sky_entry(&wanted_doc)?
         .and_then(Item::as_table_like)
         .ok_or("Invalid Codex receipt")?;
-    let Some(current) = sky_entry(&doc)? else {
-        return Ok(());
-    };
-    if !matches_entry(current, wanted) {
+    let current = sky_entry(&doc)?;
+    if let Some(current) = current
+        && !matches_entry(current, wanted)
+    {
         // A replacement belonging to a different installation is the operator's.
         if current.get("command").and_then(Item::as_str)
             != wanted.get("command").and_then(Item::as_str)
         {
-            return Ok(());
+            return Ok(false);
         }
         return Err(format!(
             "Sky registration in {} was edited; remove its entry before uninstall",
             path.display()
         ));
     }
-    let updated = if let Some(before) = text.strip_suffix(&format!("\n\n{addition}")) {
+    let updated = if current.is_none() {
+        // The MCP block can be removed separately from the profile setting.
+        if wait_origin.is_none() {
+            return Ok(true);
+        }
+        text.to_owned()
+    } else if let Some(before) = text.strip_suffix(&format!("\n\n{addition}")) {
         // The common case restores the original file bytes, including CRLF.
         before.to_string()
     } else {
@@ -456,6 +511,14 @@ fn detach_profile(path: &Path, addition: &str, created: bool) -> Result<(), Stri
             .ok_or("Invalid Codex receipt")?
             .remove("sky");
         doc.to_string()
+    };
+    let mut remaining = parse(&updated)?;
+    let updated = if codex_wait::uninstall(&mut remaining, wait_origin) {
+        codex_wait::render(&remaining, &updated)
+    } else if updated == text {
+        return Ok(true);
+    } else {
+        updated
     };
     if sky_entry(&parse(&updated)?)?.is_some() {
         return Err("Cannot safely remove Sky registration".into());
@@ -471,7 +534,67 @@ fn detach_profile(path: &Path, addition: &str, created: bool) -> Result<(), Stri
             MAX_CONFIG_BYTES,
             0o600,
         )
+    }?;
+    Ok(true)
+}
+
+fn receipt_block(base: &Path, record: &JsonValue) -> Result<String, String> {
+    let env_vars = record
+        .get("env_vars")
+        .and_then(JsonValue::as_array)
+        .ok_or("Invalid Codex receipt")?
+        .iter()
+        .map(|v| v.as_str().map(String::from).ok_or("Invalid Codex receipt"))
+        .collect::<Result<Vec<_>, _>>()?;
+    block(&session_entry(base, env_vars)?)
+}
+
+// Upgrading from a side-by-side installation that owns a hook must release
+// the old profile registration before installing a new one. Do not iterate
+// over other profiles, claim a foreign skill, or delete the installation.
+pub fn unregister(base: &Path) -> Result<JsonValue, String> {
+    install::verify(base)?;
+    let path = profile_path()?;
+    util::reject_symlink_components(&path)?;
+    let path = path
+        .canonicalize()
+        .map_err(|_| "Missing Codex configuration")?;
+    let receipt = base.join(RECORD_DIR).join(record_name(&path)?);
+    let (bytes, _) = util::read_operator_file(&receipt, MAX_CONFIG_BYTES)?
+        .ok_or("Missing Sky registration receipt for the active profile")?;
+    let record =
+        util::parse_json(std::str::from_utf8(&bytes).map_err(|_| "Invalid registration receipt")?)?;
+    if util::get_str(&record, "path") != path.to_str() {
+        return Err("Mismatched Codex registration receipt".into());
     }
+    let addition = receipt_block(base, &record)?;
+    let expected = parse(&addition)?;
+    let wanted = sky_entry(&expected)?
+        .and_then(Item::as_table_like)
+        .ok_or("Invalid Codex receipt")?;
+    let current = parse(&util::read_text(&path, MAX_CONFIG_BYTES)?)?;
+    if !sky_entry(&current)?.is_some_and(|entry| matches_entry(entry, wanted)) {
+        return Err("Active Sky entry changed or belongs to a different installation".into());
+    }
+    let created = record
+        .get("created")
+        .and_then(JsonValue::as_bool)
+        .ok_or("Invalid Codex receipt")?;
+    info_hook::detach(base, &path, &record)?;
+    if !detach_profile(
+        &path,
+        &addition,
+        created,
+        util::get_str(&record, "wait_origin"),
+    )? {
+        return Err("Active Sky entry changed during removal".into());
+    }
+    info_skill::detach(path.parent().ok_or("Missing Codex home")?, &record);
+    util::remove_operator_file(&receipt, &sky::sha256::hex(&bytes), MAX_CONFIG_BYTES)?;
+    Ok(util::obj(vec![
+        ("ok", JsonValue::Bool(true)),
+        ("unregistered", util::s(path.display().to_string())),
+    ]))
 }
 
 pub fn detach(base: &Path) -> Result<(), String> {
@@ -487,19 +610,20 @@ pub fn detach(base: &Path) -> Result<(), String> {
             {
                 return Err("Invalid Codex registration receipt path".into());
             }
-            let env_vars = record
-                .get("env_vars")
-                .and_then(JsonValue::as_array)
-                .ok_or("Invalid Codex receipt")?
-                .iter()
-                .map(|v| v.as_str().map(String::from).ok_or("Invalid Codex receipt"))
-                .collect::<Result<Vec<_>, _>>()?;
-            let addition = block(&session_entry(base, env_vars)?)?;
+            let addition = receipt_block(base, &record)?;
             let created = record
                 .get("created")
                 .and_then(JsonValue::as_bool)
                 .ok_or("Invalid Codex receipt")?;
-            detach_profile(&path, &addition, created)?;
+            info_hook::detach(base, &path, &record)?;
+            if detach_profile(
+                &path,
+                &addition,
+                created,
+                util::get_str(&record, "wait_origin"),
+            )? {
+                info_skill::detach(path.parent().ok_or("Missing Codex home")?, &record);
+            }
         }
     } else if base.join("config.json").is_file() {
         // Older versions wrote no receipt. Recognize their exact session
@@ -519,7 +643,7 @@ pub fn detach(base: &Path) -> Result<(), String> {
                 .and_then(Item::as_str);
             let exe = base.join(install::executable());
             if saved_command.is_some() && saved_command == exe.to_str() {
-                detach_profile(&path, &block(&entry(base)?)?, false)?;
+                detach_profile(&path, &block(&entry(base)?)?, false, None)?;
             }
         }
     }

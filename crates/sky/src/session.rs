@@ -14,6 +14,9 @@ use crate::tool_text::{
     read_page_with_limit,
 };
 
+type ReadArgs = (String, Option<u64>, Option<u64>, Option<String>);
+type ReadArgsError = (Option<String>, &'static str);
+
 pub const INTEGRITY_ERROR: &str = "INTEGRITY_ERROR";
 pub const TOOL_UNAVAILABLE: &str = "TOOL_UNAVAILABLE";
 pub const INVALID_ARGUMENTS: &str = "INVALID_ARGUMENTS";
@@ -83,6 +86,7 @@ pub struct Session {
     pub(crate) gate: Gate,
     pub(crate) fresh_reads: BTreeMap<String, String>,
     pub(crate) backups: crate::backups::Backups,
+    pub(crate) new_file_mode: u32,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -169,6 +173,7 @@ impl Session {
             gate,
             fresh_reads: BTreeMap::new(),
             backups: crate::backups::Backups::new(),
+            new_file_mode: 0o600,
         })
     }
 
@@ -262,11 +267,7 @@ impl Session {
         }
     }
 
-    fn parse_read_args(
-        &self,
-        args: &JsonValue,
-    ) -> Result<(String, Option<u64>, Option<u64>, Option<String>), (Option<String>, &'static str)>
-    {
+    fn parse_read_args(&self, args: &JsonValue) -> Result<ReadArgs, ReadArgsError> {
         let map = match args.as_object() {
             Some(m) => m,
             None => return Err((None, INVALID_ARGUMENTS)),

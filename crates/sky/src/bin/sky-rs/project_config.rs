@@ -111,7 +111,7 @@ pub fn attach(base: &Path, opts: &Opts, registration: &sky::json::JsonValue) -> 
         sky::mcp_server::codex_terminal_call("Use sky_run_plan and return its terminal receipt.")
     } else {
         sky::mcp_server::codex_terminal_call(
-            "Use sky_run or sky_run_plan and return the terminal candidate for review.",
+            "Use sky_run or sky_run_plan and return the terminal candidate for review. Inspect scope, check results and relevant diff. Expand review for risk, gaps or explicit requirements.",
         )
     };
     let mut instructions =
@@ -140,6 +140,7 @@ pub fn attach(base: &Path, opts: &Opts, registration: &sky::json::JsonValue) -> 
         let policy_path = util::require_str(registration, "policy")?;
         let policy_sha = util::require_str(registration, "policy_sha256")?;
         let mut entry = registration::policy_entry(base, &policy_path, &policy_sha)?;
+        registration::forward_privacy_flags(&mut entry.env_vars);
         let mut prefix = String::new();
         let mut features =
             String::from("[features]\nmulti_agent = false\nmulti_agent_v2 = false\n");

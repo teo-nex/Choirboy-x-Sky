@@ -51,10 +51,10 @@ fn deduplicate_task(view: &mut J) {
         return;
     }
     let J::Array(items) = view else { return };
-    if let J::Object(fields) = &mut items[2] {
-        if let Some((_, value)) = fields.iter_mut().find(|(name, _)| name == "content") {
-            *value = J::String(TASK_COPY.into());
-        }
+    if let J::Object(fields) = &mut items[2]
+        && let Some((_, value)) = fields.iter_mut().find(|(name, _)| name == "content")
+    {
+        *value = J::String(TASK_COPY.into());
     }
 }
 

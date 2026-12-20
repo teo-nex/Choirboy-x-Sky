@@ -13,6 +13,13 @@ const NAMESPACE: &str = "sky";
 const MAX_CONNECT_RETRIES: usize = 2;
 const MIN_RETRY_HEADROOM: Duration = Duration::from_secs(5);
 
+struct Endpoint<'a> {
+    transport: super::net::Transport,
+    url: &'a super::net::Url,
+    key: &'a str,
+    trace: Option<&'a Path>,
+}
+
 struct RequestPrefix {
     model: Option<[u8; 32]>,
     items: Vec<([u8; 32], usize)>,
@@ -29,6 +36,7 @@ pub struct Conversation {
     retained: usize,
     cache_key: Option<String>,
     affinity: Affinity,
+    loopback_responses: bool,
     misses: u8,
     previous_input_tokens: Option<u64>,
     credential: Option<[u8; 32]>,
@@ -54,6 +62,7 @@ impl Default for Conversation {
                 .ok()
                 .filter(|s| !s.is_empty()),
             affinity: Affinity::Automatic,
+            loopback_responses: false,
             misses: 0,
             previous_input_tokens: None,
             credential: None,
@@ -426,18 +435,58 @@ impl Conversation {
         deadline: Instant,
         trace: Option<&Path>,
     ) -> Result<(u16, Vec<u8>), u16> {
-        let worker: JsonValue = json::parse_control(std::str::from_utf8(body).map_err(|_| 400u16)?)
-            .map_err(|_| 400u16)?;
+        let worker = Self::parse_worker(body)?;
         let key = super::oauth::access_token_sync(base).map_err(|error| error.status)?;
+        let url =
+            super::net::parse_url("https://api.openai.com/v1/responses").map_err(|_| 500u16)?;
         self.bind_credential(&key);
-        let (request, history) = self.request(&worker)?;
+        self.dispatch(&url, &key, &worker, deadline, trace)
+    }
+
+    fn parse_worker(body: &[u8]) -> Result<JsonValue, u16> {
+        json::parse_control(std::str::from_utf8(body).map_err(|_| 400u16)?).map_err(|_| 400)
+    }
+
+    pub(super) fn gateway_turn(
+        &mut self,
+        url: &super::net::Url,
+        key: &str,
+        body: &[u8],
+        deadline: Instant,
+        trace: Option<&Path>,
+    ) -> Result<(u16, Vec<u8>), u16> {
+        let worker = Self::parse_worker(body)?;
+        self.bind_credential(key);
+        // Each bridge owns one worker. Never turn a process-wide prompt key
+        // into a shared gateway session ID. Credential rotation resets both.
+        if !self.loopback_responses {
+            self.cache_key = None;
+            self.loopback_responses = true;
+        }
+        self.dispatch(url, key, &worker, deadline, trace)
+    }
+
+    fn dispatch(
+        &mut self,
+        url: &super::net::Url,
+        key: &str,
+        worker: &JsonValue,
+        deadline: Instant,
+        trace: Option<&Path>,
+    ) -> Result<(u16, Vec<u8>), u16> {
+        // Direct ChatGPT sessions may be grouped explicitly by the operator.
+        // Otherwise scope a random key to this worker and credential.
+        if self.cache_key.is_none() {
+            let mut bytes = [0; 16];
+            sky::secutil::fill_random(&mut bytes).map_err(|_| 500u16)?;
+            self.cache_key = Some(sky::sha256::hex(&bytes));
+        }
+        let (request, history) = self.request(worker)?;
         let data = json::stringify(&request).into_bytes();
         if data.len() > MAX_WIRE {
             return Err(400);
         }
-        let url =
-            super::net::parse_url("https://api.openai.com/v1/responses").map_err(|_| 500u16)?;
-        self.send(&url, &key, (&request, &data), history, deadline, trace)
+        self.send(url, key, (&request, &data), history, deadline, trace)
     }
 
     fn bind_credential(&mut self, key: &str) {
@@ -485,8 +534,15 @@ impl Conversation {
     }
 
     fn observe_cache(&mut self, comparable: bool, usage: &sky::usage::Counts) {
-        // Cold starts, small prefixes, unknown counters and completed cache reads
-        // never justify intervening in the provider's automatic routing.
+        // After two misses, allow two unpinned direct requests before
+        // trying a newly issued hint. Never reuse the unsuccessful one.
+        if !self.loopback_responses && self.affinity == Affinity::Suppressed {
+            self.misses = 0;
+            self.previous_input_tokens = usage.input;
+            self.affinity = Affinity::Automatic;
+            self.turn_state = None;
+            return;
+        }
         let warm = comparable && self.previous_input_tokens.is_some_and(|v| v >= 1024);
         self.previous_input_tokens = usage.input;
         if !warm
@@ -497,12 +553,13 @@ impl Conversation {
             self.misses = 0;
             return;
         }
+        if self.affinity != Affinity::Trying {
+            return;
+        }
         self.misses = self.misses.saturating_add(1);
-        if self.misses >= 2 && self.turn_state.is_some() {
-            self.affinity = match self.affinity {
-                Affinity::Automatic => Affinity::Trying,
-                Affinity::Trying | Affinity::Suppressed => Affinity::Suppressed,
-            };
+        if self.misses >= 2 {
+            self.affinity = Affinity::Suppressed;
+            self.turn_state = None;
             self.misses = 0;
         }
     }
@@ -527,7 +584,8 @@ impl Conversation {
         let tools = fingerprint("tools");
         let reasoning = fingerprint("reasoning");
         let model = fingerprint("model");
-        let previous = self.previous.as_ref();
+        let prior = self.previous.take();
+        let previous = prior.as_ref();
         self.dispatches += 1;
         let ordinal = self.dispatches;
         let matching = previous.map_or(0, |p| {
@@ -544,10 +602,8 @@ impl Conversation {
                 && p.tools == tools
                 && p.reasoning == reasoning
         });
-        if !comparable {
-            self.misses = 0;
-            self.affinity = Affinity::Automatic;
-            self.turn_state = None;
+        if !comparable || matching == items.len() {
+            self.reset_affinity();
         }
         if let Some(trace) = trace {
             super::runner::run_event(
@@ -643,12 +699,26 @@ impl Conversation {
         self.bind_turn(request);
         let (ordinal, comparable) = self.record_prefix(request, trace);
         let mut usage = sky::usage::Counts::default();
-        let reply = self.exchange_once(transport, url, key, data, history, deadline, &mut usage);
+        let reply = self.exchange_once(
+            Endpoint {
+                transport,
+                url,
+                key,
+                trace,
+            },
+            data,
+            history,
+            deadline,
+            &mut usage,
+        );
         if matches!(reply, Ok((200, _))) {
             self.observe_cache(comparable, &usage);
+            // Only completed turns can supply hints for a strict continuation.
+            if self.turn_state.is_some() && self.affinity == Affinity::Automatic {
+                self.affinity = Affinity::Trying;
+            }
         } else {
-            self.misses = 0;
-            self.previous_input_tokens = None;
+            self.reset_affinity();
         }
         if let Some(path) = trace {
             use super::util::n;
@@ -683,9 +753,12 @@ impl Conversation {
 
     fn exchange_once(
         &mut self,
-        transport: super::net::Transport,
-        url: &super::net::Url,
-        key: &str,
+        Endpoint {
+            transport,
+            url,
+            key,
+            trace,
+        }: Endpoint<'_>,
         data: &[u8],
         history: Context,
         deadline: Instant,
@@ -696,6 +769,11 @@ impl Conversation {
             ("content-type".to_string(), "application/json".to_string()),
             ("accept".to_string(), "text/event-stream".to_string()),
         ];
+        if self.loopback_responses
+            && let Some(id) = &self.cache_key
+        {
+            headers.push(("session_id".into(), id.clone()));
+        }
         if self.affinity == Affinity::Trying
             && let Some(state) = &self.turn_state
         {
@@ -705,6 +783,36 @@ impl Conversation {
             transport, "POST", url, &headers, data, deadline, MAX_WIRE,
         )
         .map_err(|e| e.status())?;
+        // An explicit short HTTP rejection is the only post-dispatch retry.
+        // Never replay an interrupted POST, SSE error or quota event.
+        if let Some(seconds @ 0..=5) = response.retry_after_seconds() {
+            let delay = Duration::from_secs(seconds.max(1));
+            if deadline.saturating_duration_since(Instant::now()) > delay + MIN_RETRY_HEADROOM {
+                drop(response);
+                if let Some(path) = trace {
+                    use super::util::n;
+                    super::runner::run_event(
+                        path,
+                        "responses_retry",
+                        vec![
+                            ("request", n(self.dispatches)),
+                            ("status", n(429)),
+                            ("delay_ms", n(delay.as_millis() as u64)),
+                        ],
+                    );
+                }
+                std::thread::sleep(delay);
+                if deadline.saturating_duration_since(Instant::now()) <= MIN_RETRY_HEADROOM {
+                    return Err(429);
+                }
+                let transport =
+                    super::net::connect_for_request(url, deadline).map_err(|e| e.status())?;
+                response = super::net::exchange_connected(
+                    transport, "POST", url, &headers, data, deadline, MAX_WIRE,
+                )
+                .map_err(|e| e.status())?;
+            }
+        }
         if response.status != 200 {
             return Err(response.status);
         }
@@ -771,6 +879,7 @@ impl Conversation {
                             })
                             .or_else(|| msg.get("code").and_then(JsonValue::as_str));
                         return Err(match code {
+                            Some("model_cooldown") if self.loopback_responses => 429,
                             Some("subscription_sharing_usage_limit_exceeded") => 429,
                             Some("subscription_sharing_usage_unavailable") => 403,
                             _ => 502,
@@ -781,6 +890,9 @@ impl Conversation {
                     }
                 };
                 let out = self.completion(&result, length, history, key)?;
+                if length {
+                    self.reset_affinity();
+                }
                 return Ok((200, out));
             }
         }
@@ -796,7 +908,7 @@ mod audit_request_tests {
         socket
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
-        let head = super::super::net::read_request_head(socket, 8192).unwrap();
+        let mut head = super::super::net::read_request_head(socket, 8192).unwrap();
         let (_, value) = head
             .headers
             .iter()
@@ -804,8 +916,11 @@ mod audit_request_tests {
             .unwrap();
         let size: usize = std::str::from_utf8(value).unwrap().parse().unwrap();
         let remaining = size.checked_sub(head.rest.len()).unwrap();
-        let read = std::io::copy(&mut socket.take(remaining as u64), &mut std::io::sink()).unwrap();
-        assert_eq!(read, remaining as u64);
+        socket
+            .take(remaining as u64)
+            .read_to_end(&mut head.rest)
+            .unwrap();
+        assert_eq!(head.rest.len(), size);
         head
     }
 
@@ -1016,8 +1131,9 @@ mod audit_request_tests {
     }
 
     #[test]
-    fn hits_unknown_estimates_and_small_prefixes_do_not_enable_affinity() {
+    fn hits_unknown_estimates_and_small_prefixes_do_not_suppress_affinity() {
         let mut adapter = Conversation {
+            affinity: Affinity::Trying,
             turn_state: Some("test".into()),
             ..Conversation::default()
         };
@@ -1032,30 +1148,32 @@ mod audit_request_tests {
             r#"{"input_tokens":3000,"cached_input_tokens":2048}"#,
         ] {
             adapter.observe_cache(true, &sky::usage::Counts::from_provider(&parse(raw)));
-            assert!(adapter.affinity == Affinity::Automatic);
+            assert!(adapter.affinity == Affinity::Trying);
         }
     }
 
     #[test]
     fn only_a_continuation_replays_the_first_server_routing_token() {
+        check_routing_headers(false, [false, true, true, false, false, true, false, false]);
+    }
+
+    #[test]
+    fn loopback_gateway_reuses_only_completed_same_turn_hints() {
+        check_routing_headers(true, [false, true, true, false, false, false, false, false]);
+    }
+
+    fn check_routing_headers(gateway: bool, expected_headers: [bool; 8]) {
         use std::{io::Write, net::TcpListener, thread};
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url =
             super::super::net::parse_url(&format!("http://{}/", listener.local_addr().unwrap()))
                 .unwrap();
         let peer = thread::spawn(move || {
-            for (index, expected) in [
-                None,
-                None,
-                None,
-                Some("route-A"),
-                Some("route-A"),
-                None,
-                None,
-                None,
-            ]
-            .into_iter()
-            .enumerate()
+            let mut session = None;
+            for (index, expected) in expected_headers
+                .map(|sent| sent.then_some("route-A"))
+                .into_iter()
+                .enumerate()
             {
                 let (mut socket, _) = listener.accept().unwrap();
                 socket
@@ -1068,6 +1186,25 @@ mod audit_request_tests {
                     .find(|(k, _)| k == "x-codex-turn-state")
                     .map(|(_, v)| std::str::from_utf8(v).unwrap());
                 assert_eq!(sent, expected);
+                let id = head
+                    .headers
+                    .iter()
+                    .find(|(k, _)| k == "session_id")
+                    .map(|(_, v)| std::str::from_utf8(v).unwrap());
+                {
+                    let request = parse(std::str::from_utf8(&head.rest).unwrap());
+                    let key = request
+                        .get("prompt_cache_key")
+                        .and_then(JsonValue::as_str)
+                        .unwrap();
+                    assert_eq!(id, gateway.then_some(key));
+                    assert_eq!(key.len(), 64);
+                    match index {
+                        0 => session = Some(key.to_owned()),
+                        7 => assert_ne!(session.as_deref(), Some(key)),
+                        _ => assert_eq!(session.as_deref(), Some(key)),
+                    }
+                }
                 let next = if expected.is_some() {
                     "ignored-rotation"
                 } else {
@@ -1085,7 +1222,10 @@ mod audit_request_tests {
         let temp = super::super::util::TempDir::new().unwrap();
         let trace = temp.path().join("events.jsonl");
         std::fs::File::create(&trace).unwrap();
-        let mut adapter = Conversation::default();
+        let mut adapter = Conversation {
+            cache_key: None,
+            ..Conversation::default()
+        };
         let mut messages = vec![parse(r#"{"role":"user","content":"first task"}"#)];
         for step in 0..8 {
             let key = if step == 7 {
@@ -1093,22 +1233,32 @@ mod audit_request_tests {
             } else {
                 "first-credential"
             };
-            adapter.bind_credential(key);
             if step == 6 {
                 messages.push(parse(r#"{"role":"user","content":"follow-up task"}"#));
             }
-            let (request, history) = adapter.request(&worker(messages.clone())).unwrap();
-            let wire = json::stringify(&request);
-            adapter
-                .send(
-                    &url,
-                    key,
-                    (&request, wire.as_bytes()),
-                    history,
-                    Instant::now() + Duration::from_secs(5),
-                    Some(&trace),
-                )
-                .unwrap();
+            let input = worker(messages.clone());
+            let deadline = Instant::now() + Duration::from_secs(5);
+            if gateway {
+                adapter
+                    .gateway_turn(
+                        &url,
+                        key,
+                        json::stringify(&input).as_bytes(),
+                        deadline,
+                        Some(&trace),
+                    )
+                    .unwrap();
+            } else {
+                adapter.bind_credential(key);
+                if step == 7 {
+                    // A fresh credential may restore an operator override.
+                    assert_eq!(adapter.cache_key, Conversation::default().cache_key);
+                    adapter.cache_key = None;
+                }
+                adapter
+                    .dispatch(&url, key, &input, deadline, Some(&trace))
+                    .unwrap();
+            }
             messages.push(parse(r#"{"role":"assistant","content":"working"}"#));
         }
         peer.join().unwrap();
@@ -1123,7 +1273,7 @@ mod audit_request_tests {
             .map(parse)
             .filter_map(|row| row.get("turn_state_sent").and_then(JsonValue::as_bool))
             .collect();
-        assert_eq!(sent, [false, false, false, true, true, false, false, false]);
+        assert_eq!(sent, expected_headers);
         let ordinals: Vec<_> = log
             .lines()
             .map(parse)
@@ -1131,6 +1281,92 @@ mod audit_request_tests {
             .map(|r| r.get("request").unwrap().as_u64().unwrap())
             .collect();
         assert_eq!(ordinals, [1, 2, 3, 4, 5, 6, 7, 8]);
+    }
+
+    #[test]
+    fn loopback_changes_to_request_settings_discard_the_hint() {
+        let user = parse(r#"{"role":"user","content":"fixture"}"#);
+        let output = parse(r#"{"role":"assistant","content":"working"}"#);
+        for (field, value) in [
+            ("model", parse(r#""other""#)),
+            ("tools", parse("[]")),
+            ("reasoning_effort", parse(r#""medium""#)),
+        ] {
+            let mut adapter = Conversation {
+                loopback_responses: true,
+                ..Conversation::default()
+            };
+            let first = adapter.request(&worker(vec![user.clone()])).unwrap().0;
+            adapter.record_prefix(&first, None);
+            adapter.turn_state = Some("old-hint".into());
+            adapter.affinity = Affinity::Trying;
+            let mut next = worker(vec![user.clone(), output.clone()]);
+            super::super::util::set_field(&mut next, field, value);
+            let changed = adapter.request(&next).unwrap().0;
+            assert!(!adapter.record_prefix(&changed, None).1, "{field}");
+            assert!(adapter.turn_state.is_none(), "{field}");
+        }
+    }
+
+    #[test]
+    fn loopback_hints_do_not_cross_failed_partial_repeated_or_independent_requests() {
+        use std::{io::Write, net::TcpListener, thread};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = super::super::net::parse_url(&format!(
+            "http://{}/responses",
+            listener.local_addr().unwrap()
+        ))
+        .unwrap();
+        let peer = thread::spawn(move || {
+            let mut first_session = None;
+            for step in 0..6 {
+                let (mut socket, _) = listener.accept().unwrap();
+                let head = read_fixture_request(&mut socket);
+                let session = head
+                    .headers
+                    .iter()
+                    .find(|(k, _)| k == "session_id")
+                    .unwrap()
+                    .1
+                    .clone();
+                if step == 0 {
+                    first_session = Some(session.clone());
+                }
+                assert_eq!(first_session.as_ref() == Some(&session), step != 5);
+                let sent = head.headers.iter().any(|(k, _)| k == "x-codex-turn-state");
+                assert_eq!(sent, step == 1, "step {step}");
+                let event = match step {
+                    1 => r#"{"type":"error","error":{"code":"model_cooldown"}}"#,
+                    2 => {
+                        r#"{"type":"response.incomplete","response":{"status":"incomplete","output":[],"incomplete_details":{"reason":"max_output_tokens"}}}"#
+                    }
+                    _ => {
+                        r#"{"type":"response.completed","response":{"status":"completed","output":[]}}"#
+                    }
+                };
+                let body = format!("data: {event}\n\n");
+                write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nX-Codex-Turn-State: hint\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        let mut adapter = Conversation::default();
+        let mut messages = vec![parse(r#"{"role":"user","content":"fixture"}"#)];
+        for step in 0..6 {
+            if step == 5 {
+                adapter = Conversation::default();
+            }
+            let input = json::stringify(&worker(messages.clone()));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let result = adapter.gateway_turn(&url, "fixture", input.as_bytes(), deadline, None);
+            if step == 1 {
+                assert_eq!(result.unwrap_err(), 429);
+            } else {
+                assert_eq!(result.unwrap().0, 200);
+            }
+            if step != 3 {
+                messages.push(parse(r#"{"role":"assistant","content":"working"}"#));
+            }
+        }
+        peer.join().unwrap();
     }
 
     #[test]
@@ -1226,7 +1462,71 @@ mod audit_request_tests {
     }
 
     #[test]
-    fn every_dispatched_failure_is_terminal_and_usage_is_private() {
+    fn retries_one_short_http_429_within_the_original_deadline() {
+        use std::{io::Write, net::TcpListener, thread};
+        let refusal = "HTTP/1.1 429 Rate Limited\r\nRetry-After: 0\r\nContent-Length: 0\r\n\r\n";
+        let long = "HTTP/1.1 429 Rate Limited\r\nRetry-After: 6\r\nContent-Length: 0\r\n\r\n";
+        let body = "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[]}}\n\n";
+        let ok = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        for (replies, budget, expected) in [
+            (vec![refusal, ok.as_str()], 10, 200),
+            (vec![refusal, refusal], 10, 429),
+            (vec![refusal], 5, 429),
+            (vec![long], 20, 429),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = super::super::net::parse_url(&format!(
+                "http://{}/",
+                listener.local_addr().unwrap()
+            ))
+            .unwrap();
+            let attempts = replies.len();
+            let replies: Vec<_> = replies.into_iter().map(str::to_owned).collect();
+            let peer = thread::spawn(move || {
+                let mut previous = None;
+                for reply in replies {
+                    let (mut socket, _) = listener.accept().unwrap();
+                    socket
+                        .set_read_timeout(Some(Duration::from_secs(3)))
+                        .unwrap();
+                    let head = read_fixture_request(&mut socket);
+                    if let Some(first) = previous {
+                        assert_eq!(head.rest, first);
+                    }
+                    previous = Some(head.rest);
+                    socket.write_all(reply.as_bytes()).unwrap();
+                }
+            });
+            let dir = super::super::util::TempDir::new().unwrap();
+            let trace = dir.path().join("events.jsonl");
+            std::fs::write(&trace, b"").unwrap();
+            let mut adapter = Conversation {
+                cache_key: Some("explicit-private-key".into()),
+                ..Conversation::default()
+            };
+            let task = worker(vec![parse(r#"{"role":"user","content":"fixture"}"#)]);
+            let reply = adapter.dispatch(
+                &url,
+                "fixture",
+                &task,
+                Instant::now() + Duration::from_secs(budget),
+                Some(&trace),
+            );
+            assert_eq!(reply.map(|v| v.0).unwrap_or_else(|status| status), expected);
+            peer.join().unwrap();
+            let log = std::fs::read_to_string(trace).unwrap();
+            assert_eq!(log.matches("responses_retry").count(), attempts - 1);
+            assert_eq!(log.matches("responses_usage").count(), 1);
+            assert!(!log.contains("explicit-private-key"));
+            assert_eq!(adapter.cache_key.as_deref(), Some("explicit-private-key"));
+        }
+    }
+
+    #[test]
+    fn ambiguous_failures_and_quota_events_are_terminal_and_usage_is_private() {
         use std::{io::Write, net::TcpListener, sync::mpsc, thread};
         let incomplete = "data: {\"type\":\"response.created\"}\n\n";
         let failure = r#"data: {"type":"response.failed","response":{"error":{"code":"subscription_sharing_usage_limit_exceeded"},"usage":{"input_tokens":2048,"input_tokens_details":{"cached_tokens":1152},"output_tokens":10,"fixture-private-field":"never-log"}}}
@@ -1248,6 +1548,7 @@ mod audit_request_tests {
         };
         let mut messages = vec![parse(r#"{"role":"user","content":"private-prompt-text"}"#)];
         for (wire, code) in [
+            (refused(429), 429u16),
             (refused(502), 502u16),
             (refused(503), 503),
             (refused(504), 504),
@@ -1317,7 +1618,7 @@ mod audit_request_tests {
             assert!(!log.contains(secret));
         }
         let rows: Vec<_> = log.lines().map(parse).collect();
-        assert_eq!(rows.len(), 12);
+        assert_eq!(rows.len(), 14);
         assert_eq!(rows[0].get("previous_input_items"), Some(&JsonValue::Null));
         assert_eq!(
             rows[2].get("matching_input_items").unwrap().as_u64(),
@@ -1349,9 +1650,9 @@ mod audit_request_tests {
         );
         assert_eq!(rows[1].get("input_tokens"), Some(&JsonValue::Null));
         assert_eq!(
-            rows[11].get("cached_input_tokens").unwrap().as_u64(),
+            rows[13].get("cached_input_tokens").unwrap().as_u64(),
             Some(1152)
         );
-        assert_eq!(rows[11].get("status").unwrap().as_u64(), Some(429));
+        assert_eq!(rows[13].get("status").unwrap().as_u64(), Some(429));
     }
 }

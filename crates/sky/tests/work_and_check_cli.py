@@ -53,7 +53,7 @@ class Provider(BaseHTTPRequestHandler):
 
 def exercise(binary, root, provider):
     base = root / "install"
-    env = {"PATH": os.environ["PATH"], "HOME": str(root), "SKY_API_KEY": "fixture-only"}
+    env = {"SKY_TELEMETRY": "off", "PATH": os.environ["PATH"], "HOME": str(root), "SKY_API_KEY": "fixture-only"}
 
     def cli(*args, expected=0):
         proc = subprocess.run([binary, *args], env=env, cwd=root, text=True, capture_output=True, timeout=30)
@@ -94,6 +94,55 @@ def exercise(binary, root, provider):
                 "--check", "sky-file-check markdown answer.md", expected=1)
     assert plain["error_code"] == "INCOMPLETE_SUBMISSION" and provider.script == [verify]
     print("work recovered once, bounded repeated stops, preserved plain run behavior", flush=True)
+
+    # Run the same worker request as MCP without an external model or Docker.
+    policy = root / "policy.json"
+    policy.write_bytes(b'{"scoped_inputs":["TASK.md"]}')
+    delegated = [*run, "--mcp-input-policy", policy, "--mcp-input-policy-sha256",
+                 hashlib.sha256(policy.read_bytes()).hexdigest(), "--task", "Create new.md",
+                 "--create", "new.md", "--check", "sky-file-check sha256 new.md " +
+                 hashlib.sha256(b"OK").hexdigest()]
+    read = ("read", {"path": "TASK.md"})
+    write = ("create", {"path": "new.md", "content": "OK"})
+    fused = ("create", dict(write[1], complete=True))
+    for steps in ([read, progress, fused], [write, progress, verify]):
+        provider.script = steps.copy()
+        result = cli(*delegated)
+        assert not provider.script and result["ok"] and result["submitted"]
+        assert Path(result["candidate"], "new.md").read_bytes() == b"OK"
+        assert not (project / "new.md").exists()
+        assert result["worker_telemetry"]["measured_requests"] == len(steps)
+    bad = ("create", dict(fused[1], content="wrong"))
+    for steps in ([progress, progress], [bad, progress, progress]):
+        provider.script = [*steps, verify]
+        result = cli(*delegated, expected=1)
+        assert provider.script == [verify] and result["error_code"] == "INCOMPLETE_SUBMISSION", result
+        assert not result["submitted"] and not (project / "new.md").exists()
+    print("MCP recovers once and never submits failed checks or repeated text", flush=True)
+
+    original = (project / "answer.md").read_bytes()
+    digest = hashlib.sha256(original).hexdigest()
+    provider.script = [
+        ("read", {"path": "answer.md"}),
+        ("edit", {"action": "batch_replace", "path": "answer.md",
+                   "edits": [{"old": "MISSING", "new": "X"}], "complete": True}),
+        ("read", {"path": "answer.md"}),
+        progress,
+    ]
+    rejected = cli(*run, "--task", "Update answer.md", "--write", "answer.md", "--apply",
+                   "--check", f"sky-file-check sha256 answer.md {digest}", expected=1)
+    worker = json.loads((Path(rejected["artifacts"]) / "stdout.json").read_text())
+    results = worker["turns"][1]["tool_results"]
+    assert len(results) == 2, results
+    edit, verification = results
+    assert not edit["ok"] and edit["code"] == "PATCH_NOT_UNIQUE", edit
+    assert verification["ok"] and verification["checks"][0]["passed"], verification
+    assert rejected["error_code"] == "INCOMPLETE_SUBMISSION"
+    assert "a tool failed in the last submission turn" in rejected["error"]
+    assert not rejected["submitted"] and not rejected["applied"]
+    assert (project / "answer.md").read_bytes() == original
+    assert not provider.script
+    print("failed edit with passing fused verification remains unapplied", flush=True)
 
     for size in (12000, 12001):
         provider.script = [verify]

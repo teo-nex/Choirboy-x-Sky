@@ -90,8 +90,7 @@ pub fn digest(data: &[u8]) -> [u8; 32] {
 #[cfg(test)]
 fn portable_digest(data: &[u8]) -> [u8; 32] {
     let mut state = H0;
-    let chunks = data.chunks_exact(64);
-    let remainder = chunks.remainder();
+    let (chunks, remainder) = data.as_chunks::<64>();
 
     for block in chunks {
         process_block(&mut state, block);

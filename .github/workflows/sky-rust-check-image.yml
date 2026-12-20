@@ -1,0 +1,53 @@
+name: Sky Rust check image
+on:
+  pull_request:
+    paths:
+      - beta/images/Dockerfile.rust-checks
+      - .github/workflows/sky-rust-check-image.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  formatting:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Build the pinned Rust image
+        run: docker build -f beta/images/Dockerfile.rust-checks -t sky-rust-checks:ci beta/images
+      - name: Check Edition 2024 formatting in a restricted container
+        shell: bash
+        run: |
+          set -euo pipefail
+          fixture="$(mktemp -d)"
+          trap 'rm -rf "$fixture"' EXIT
+          mkdir -p "$fixture/src"
+          printf '[package]\nname = "sky-fmt-fixture"\nversion = "0.1.0"\nedition = "2024"\n' > "$fixture/Cargo.toml"
+          printf 'fn main() {\n    println!("sky");\n}\n' > "$fixture/src/main.rs"
+
+          check_format() {
+            tar -C "$fixture" -cf - Cargo.toml src |
+              docker run --rm -i --network=none --read-only --cap-drop=ALL \
+                --security-opt=no-new-privileges --user=65534:65534 \
+                --tmpfs /work:rw,mode=1777 --workdir=/work \
+                --env PATH=/usr/local/go/bin:/usr/local/cargo/bin:/usr/local/bin:/usr/bin:/bin \
+                --env HOME=/work/home --env CARGO_HOME=/work/cargo --env TMPDIR=/work/tmp \
+                --env CARGO_NET_OFFLINE=true --env RUSTUP_HOME=/work/absent-rustup \
+                --entrypoint /bin/sh sky-rust-checks:ci -ec '
+                  mkdir -p /work/project /work/home /work/cargo /work/tmp
+                  cd /work/project
+                  tar -xf -
+                  /usr/bin/timeout 15s cargo fmt --all -- --check
+                '
+          }
+          check_format
+          printf 'fn main(){println!("sky");}\n' > "$fixture/src/main.rs"
+          if check_format > "$fixture/format-report" 2>&1; then
+            echo "Expected the unformatted fixture to fail" >&2
+            exit 1
+          fi
+          grep -F 'Diff in /work/project/src/main.rs' "$fixture/format-report"

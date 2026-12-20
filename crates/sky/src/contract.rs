@@ -216,12 +216,12 @@ fn study_public_input_pins(path: &str) -> Option<&'static Vec<&'static str>> {
 
 #[cfg(feature = "study-public-inputs")]
 pub(crate) fn verify_study_public_input(path: &str, sha256: &str) -> Result<(), String> {
-    if let Some(hashes) = study_public_input_pins(path) {
-        if !hashes.contains(&sha256) {
-            return Err(format!(
-                "study public input '{path}' differs from pinned bytes"
-            ));
-        }
+    if let Some(hashes) = study_public_input_pins(path)
+        && !hashes.contains(&sha256)
+    {
+        return Err(format!(
+            "study public input '{path}' differs from pinned bytes"
+        ));
     }
     Ok(())
 }

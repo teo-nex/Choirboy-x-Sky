@@ -63,8 +63,14 @@ pub(super) fn environment(base: &Path, project: &Path) -> Result<String, String>
     };
     #[cfg(not(any(unix, windows)))]
     let identity = String::new();
-    let engine_file =
-        Root::open(base)?.read("runtime/engine.json", json::MAX_CONTROL_JSON_BYTES)?;
+    let profile = crate::engine::resolve_oci_profile(base, project)?;
+    let engine_relpath = profile
+        .strip_prefix(base)
+        .map_err(|_| "OCI profile outside installation")?
+        .to_str()
+        .ok_or("Non-Unicode profile path")?
+        .replace('\\', "/");
+    let engine_file = Root::open(base)?.read(&engine_relpath, json::MAX_CONTROL_JSON_BYTES)?;
     Ok(hash(obj(vec![
         ("schema", s(KEY)),
         ("launcher", s(binary_digest()?)),
@@ -161,7 +167,7 @@ impl Request {
             Some(model) => config.with_model(model)?,
             None => config,
         };
-        let engine = engine::resolve(opts.one("engine"), engine::installed(base).as_deref())?;
+        let engine = engine::for_provider(base, opts.one("engine"), &config.provider_name)?;
         let mut names = super::input_names(project)?;
         names.push("TASK.md".into());
         let inputs = selection::select_with(project, Some(&names), false, &[])?;
@@ -278,6 +284,20 @@ fn checked_report(
         )
     }
     .ok()??;
+    match (receipt.get("receipt_version"), receipt.get("modes")) {
+        (None, None) => (),
+        (Some(version), Some(modes)) if version.as_u64()? == 2 => {
+            let expected = if applied {
+                sky::candidate_delivery::NEW_OUTPUT_MODE as u64
+            } else {
+                modes.get(name)?.as_u64()?
+            };
+            if expected != file.mode as u64 {
+                return None;
+            }
+        }
+        _ => return None,
+    }
     if file.sha256 != get_str(files, name)? {
         return None;
     }

@@ -5,6 +5,9 @@ on:
 
 permissions:
   contents: read
+  actions: read
+env:
+  SKY_TELEMETRY: "off"
 jobs:
   build:
     timeout-minutes: 20
@@ -22,11 +25,24 @@ jobs:
           persist-credentials: false
       - name: Test external harness adapters
         run: node --test scripts/ci/omp-sky-cache.test.mjs scripts/ci/sky-responses-ws.test.mjs scripts/ci/sky-cache-instructions.test.mjs
+      - name: Test offline PR review, verified delivery and benchmark pricing
+        if: matrix.platform == 'linux-x86_64'
+        run: |
+          python3 -B scripts/test_prepare_pr_review.py
+          python3 -B scripts/test_sky_delivery.py
+          python3 -B scripts/test_sky_costs.py
       - name: Check Rust formatting
         if: matrix.platform == 'linux-x86_64'
         run: cargo fmt --manifest-path crates/sky/Cargo.toml --all -- --check
       - name: Test standalone library and CLI
         run: cargo test --locked --manifest-path crates/sky/Cargo.toml --features standalone-client --lib --bin sky --bin sky-rs --no-fail-fast
+      - name: Test standalone MCP and native apply receipts
+        if: matrix.platform == 'macos-arm64'
+        shell: bash
+        run: |
+          cargo test --locked --manifest-path crates/sky/Cargo.toml --features standalone-client --test standalone_mcp
+          python3 -B crates/sky/tests/launcher_apply_cli.py --binary crates/sky/target/debug/sky-rs
+          python3 -B crates/sky/tests/registration_cli.py crates/sky/target/debug/sky-rs
       - name: Test Docker execution, timeouts and cleanup
         if: matrix.platform == 'linux-x86_64'
         shell: bash
@@ -53,6 +69,7 @@ jobs:
           mkdir "$smoke"
           # Git Bash tar cannot reliably resolve the Windows drive in RUNNER_TEMP.
           python -B -m tarfile -e "$archive" "$smoke"
+          python -B ../crates/sky/tests/telemetry_cli.py "$smoke/$BINARY"
           "$smoke/$BINARY" install --prefix "$smoke/installed" --sha256 "$(cut -d ' ' -f 1 SHA256SUMS)"
           "$smoke/installed/bin/$BINARY" verify --base "$smoke/installed"
           "$smoke/installed/bin/$BINARY" --version | python -c 'import json, os, sys; assert json.load(sys.stdin)["source_commit"] == os.environ["GITHUB_SHA"]'
@@ -63,23 +80,53 @@ jobs:
           "$smoke/installed/bin/$BINARY" agent-config --base "$smoke/installed" --codex
           "$smoke/installed/bin/$BINARY" agent-config --base "$smoke/installed" --codex
           python -c 'import os, pathlib, tomllib; c = tomllib.loads((pathlib.Path(os.environ["CODEX_HOME"]) / "config.toml").read_text()); assert c["model"] == "fixture"; assert "--session-projects" in c["mcp_servers"]["sky"]["args"]'
-      - name: Verify upgrades from Beta 4.9 and 4.9.1 and rollback
+      - name: Verify upgrade and rollback from 4.9, 4.9.1, 4.9.2, 5.0.2, 5.0.3, 5.0.4, 5.0.5, 5.0.6, 5.0.7 and 5.0.8
         shell: bash
         env:
           PLATFORM: ${{ matrix.platform }}
           BINARY: ${{ matrix.binary }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          for previous in 4.9 4.9.1; do
-            archive="$RUNNER_TEMP/sky-native-0.1.0-beta.${previous}-$PLATFORM.tar.gz"
-            curl --fail --location --silent --show-error --retry 3 "https://github.com/teo-nex/Sky/releases/download/v0.1.0-beta.${previous}/${archive##*/}" -o "$archive"
-            python -B scripts/ci/upgrade.py "$archive" "$RUNNER_TEMP/sky-native-smoke/installed/bin/$BINARY"
+          for previous in 4.9 4.9.1 4.9.2 5.0.2 5.0.3 5.0.4 5.0.5 5.0.6 5.0.7 5.0.8; do
+            name="sky-native-0.1.0-beta.${previous}-$PLATFORM.tar.gz"
+            archive="$RUNNER_TEMP/$name"
+            url="https://github.com/teo-nex/Sky/releases/download/v0.1.0-beta.${previous}/$name"
+            if ! curl --fail --location --silent --show-error --retry 2 --max-time 40 "$url" -o "$archive"; then
+              # The release CDN can return 503. Recent patch builds also
+              # have retained Actions artifacts. Both paths use the same SHA pins.
+              case "$previous" in
+                4.9.1) run_id=48903356297 ;;
+                4.9.2) run_id=48908013227 ;;
+                5.0.2) run_id=49277199666 ;;
+                5.0.3) run_id=49309752551 ;;
+                5.0.4) run_id=49331713909 ;;
+                5.0.5) run_id=49352263669 ;;
+                5.0.6) run_id=49424691933 ;;
+                5.0.7) run_id=50382243387 ;;
+                5.0.8) run_id=50579939723 ;;
+                *) exit 1 ;;
+              esac
+              previous_dir="$RUNNER_TEMP/sky-previous-$previous"
+              gh run download "$run_id" --repo teo-nex/Sky --name "sky-$PLATFORM" --dir "$previous_dir"
+              archive="$previous_dir/$name"
+            fi
+            env -u GH_TOKEN python -B scripts/ci/upgrade.py "$archive" "$RUNNER_TEMP/sky-native-smoke/installed/bin/$BINARY"
           done
+      - name: Check Antigravity model selection and macOS sandbox before inference
+        if: matrix.platform == 'macos-arm64'
+        shell: bash
+        run: python -B crates/sky/tests/antigravity_cli.py "$RUNNER_TEMP/sky-native-smoke/installed/bin/sky-rs"
+      - name: Check Windows Antigravity CLI, MCP and built-in checks
+        if: matrix.platform == 'windows-x86_64'
+        shell: pwsh
+        run: python -B crates/sky/tests/antigravity_windows.py "$env:RUNNER_TEMP/sky-native-smoke/installed/bin/sky-rs.exe"
       - name: Run installed CLI and MCP task smoke
         shell: bash
         env:
           BINARY: ${{ matrix.binary }}
         run: |
           binary="$RUNNER_TEMP/sky-native-smoke/installed/bin/$BINARY"
+          python -B crates/sky/tests/remote_login_cli.py "$binary"
           python -B benchmarks/standalone_task.py --binary "$binary" --builtin-check --runs 3 > standalone-smoke.json
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:

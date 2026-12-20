@@ -15,9 +15,14 @@ use rusqlite::{
 };
 use std::cell::Cell as Counter;
 
+pub(super) const QUERY_PATH: &str = "This SQL call has no input file. To query the input table data, supply the granted path on every code_compute call. Use one read-only SELECT or non-recursive WITH.";
+pub(super) const QUERY_FIELDS: &str = "Use one read-only SELECT or non-recursive WITH over data. Reread the header or JSON keys with code_read. Use those exact column names and quote reserved words.";
+pub(super) const TABLE_QUERY: &str = "Use one read-only SELECT or non-recursive WITH over data and the exact field names. Check column spelling and quote reserved words.";
 pub(super) const QUERY: &str = "Invalid table query. Use one read-only SELECT or non-recursive WITH over data and the CSV header names.";
 pub(super) const FORM: &str =
     "Tabular SQL needs a granted CSV/TSV path and one SELECT or WITH statement.";
+pub(super) const SOURCE_FORM: &str = "Use a granted CSV/TSV or JSON records path, or a .md or .txt path ending in a JSON array of records.";
+pub(super) const OBJECT_FORM: &str = "Use a formula on the JSON object, e.g. sum(data.items) for an integer array field. SQL requires a flat record array or CSV/TSV.";
 pub(super) const JSON_FORM: &str = "Keep the JSON path and use a formula in expr. For an object with an integer array named items, use sum(data.items). SQL tables require CSV/TSV.";
 pub(super) const CELLS: &str = "Return small rows of integers or short identifier labels. Cast or round fractional results explicitly.";
 pub(super) const RESULT_SIZE: &str = "The SQL result exceeds 128 cells or 2048 bytes. Aggregate in SQL or select a smaller set of rows and columns.";
@@ -35,7 +40,7 @@ pub(super) fn is_query(expr: &str) -> bool {
         && !rest.trim_start().starts_with('=')
 }
 
-fn label(s: &str) -> bool {
+pub(super) fn label(s: &str) -> bool {
     (1..=64).contains(&s.len())
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
@@ -60,6 +65,7 @@ pub(super) fn valid_rows(v: &J, scalar: bool) -> bool {
                 && row.iter().all(|v| {
                     (scalar
                         && matches!(v, J::Number(n) if n.parse::<f64>().is_ok_and(f64::is_finite)))
+                        || (!scalar && matches!(v, J::Null))
                         || v.as_str().is_some_and(label)
                         || v.as_integer_lexeme()
                             .is_some_and(|s| s.parse::<i64>().is_ok_and(|n| n.to_string() == s))
@@ -74,7 +80,7 @@ fn sql_error(err: Error) -> &'static str {
     ) {
         WORK
     } else {
-        QUERY
+        TABLE_QUERY
     }
 }
 
@@ -138,7 +144,7 @@ fn exact_integer(text: &str) -> Option<i64> {
     text.parse::<i64>().ok().filter(|n| n.to_string() == text)
 }
 
-fn load(db: &mut Connection, table: &input::Table) -> R<()> {
+fn load(db: &mut Connection, table: &input::Table, typed: bool) -> R<()> {
     let names = &table.headers;
     if names.is_empty() || names.len() > MAX_COLS || names.iter().any(|s| s.contains('\0')) {
         return Err(COLUMNS);
@@ -152,16 +158,18 @@ fn load(db: &mut Connection, table: &input::Table) -> R<()> {
     // when the entire column has losslessly representable integer literals.
     db.execute(&format!("CREATE TABLE data ({columns})"), [])
         .map_err(|_| COLUMNS)?;
-    let mut numeric = vec![true; names.len()];
-    for item in &table.rows {
-        let Value::Row(row, _) = item else {
-            return Err(INPUT);
-        };
-        for (i, key) in names.iter().enumerate() {
-            let Some(Value::Text(text)) = row.get(key) else {
+    let mut numeric = vec![!typed; names.len()];
+    if !typed {
+        for item in &table.rows {
+            let Value::Row(row, _) = item else {
                 return Err(INPUT);
             };
-            numeric[i] &= exact_integer(text).is_some();
+            for (i, key) in names.iter().enumerate() {
+                let Some(Value::Text(text)) = row.get(key) else {
+                    return Err(INPUT);
+                };
+                numeric[i] &= exact_integer(text).is_some();
+            }
         }
     }
     let tx = db.transaction().map_err(sql_error)?;
@@ -175,13 +183,14 @@ fn load(db: &mut Connection, table: &input::Table) -> R<()> {
         };
         let mut cells = Vec::with_capacity(names.len());
         for (i, key) in names.iter().enumerate() {
-            let Some(Value::Text(text)) = row.get(key) else {
-                return Err(INPUT);
-            };
-            cells.push(if numeric[i] {
-                Cell::Integer(exact_integer(text).ok_or(INPUT)?)
-            } else {
-                Cell::Text(text.to_string())
+            cells.push(match row.get(key).ok_or(INPUT)? {
+                Value::Text(text) if numeric[i] => Cell::Integer(exact_integer(text).ok_or(INPUT)?),
+                Value::Text(text) => Cell::Text(text.to_string()),
+                Value::Int(n) if typed => {
+                    Cell::Integer(i64::try_from(*n).map_err(|_| input::RECORDS)?)
+                }
+                Value::Null if typed => Cell::Null,
+                _ => return Err(input::RECORDS),
             });
         }
         insert.execute(params_from_iter(cells)).map_err(sql_error)?;
@@ -195,7 +204,8 @@ fn register_math(db: &Connection) -> rusqlite::Result<()> {
     let flags = FunctionFlags::SQLITE_UTF8
         | FunctionFlags::SQLITE_DETERMINISTIC
         | FunctionFlags::SQLITE_INNOCUOUS;
-    let unary: &[(&str, fn(f64) -> f64)] = &[
+    type UnaryFunction = fn(f64) -> f64;
+    let unary: &[(&str, UnaryFunction)] = &[
         ("sqrt", f64::sqrt),
         ("sin", f64::sin),
         ("cos", f64::cos),
@@ -227,15 +237,19 @@ pub(super) fn query(expr: &str, source: Option<(&str, &[u8])>, budget: &mut Budg
         if bytes.len() > SOURCE_BYTES {
             return Err(SOURCE_SIZE);
         }
-        let sep = match path.rsplit('.').next() {
-            Some("csv") => ',',
-            Some("tsv") => '\t',
-            Some("json") => return Err(JSON_FORM),
-            _ => return Err(FORM),
-        };
-        let text = std::str::from_utf8(bytes).map_err(|_| INPUT)?;
-        let table = input::table(text.trim_start_matches('\u{feff}'), sep, budget)?;
-        load(&mut db, &table)?;
+        match path.rsplit('.').next() {
+            Some(ext @ ("csv" | "tsv")) => {
+                let text = std::str::from_utf8(bytes).map_err(|_| INPUT)?;
+                let sep = if ext == "csv" { ',' } else { '\t' };
+                let table = input::table(text.trim_start_matches('\u{feff}'), sep, budget)?;
+                load(&mut db, &table, false)?;
+            }
+            Some("json" | "md" | "txt") => {
+                let table = input::records(path, bytes, budget)?;
+                load(&mut db, &table, true)?;
+            }
+            _ => return Err(SOURCE_FORM),
+        }
     }
     db.execute_batch("PRAGMA query_only=ON;")
         .map_err(sql_error)?;
@@ -262,9 +276,15 @@ pub(super) fn query(expr: &str, source: Option<(&str, &[u8])>, budget: &mut Budg
             ticks.get() >= 800
         }),
     );
-    let mut stmt = db.prepare(expr).map_err(sql_error)?;
+    // A previous query never binds a file for the next call. Use only
+    // fixed messages here, since SQLite diagnostics can contain input text.
+    let mut stmt = db.prepare(expr).map_err(|error| match sql_error(error) {
+        TABLE_QUERY if source.is_none() => QUERY_PATH,
+        TABLE_QUERY => QUERY_FIELDS,
+        other => other,
+    })?;
     if !stmt.readonly() || stmt.column_count() == 0 {
-        return Err(QUERY);
+        return Err(TABLE_QUERY);
     }
     let width = stmt.column_count();
     let mut rows = stmt.query([]).map_err(sql_error)?;
@@ -278,6 +298,7 @@ pub(super) fn query(expr: &str, source: Option<(&str, &[u8])>, budget: &mut Budg
         for col in 0..width {
             let cell = match row.get_ref(col).map_err(sql_error)? {
                 ValueRef::Integer(n) => J::Number(n.to_string()),
+                ValueRef::Null if source.is_some() => J::Null,
                 ValueRef::Real(n) if source.is_none() && n.is_finite() => J::Number(n.to_string()),
                 ValueRef::Text(s) => {
                     let value = std::str::from_utf8(s).map_err(|_| CELLS)?;
@@ -311,6 +332,23 @@ mod tests {
         )
     }
     #[test]
+    fn prepare_hints_distinguish_missing_files_and_column_names() {
+        let q = "SELECT n FROM data";
+        assert!(run(q).is_ok());
+        let no_file = query(q, None, &mut Budget::new()).unwrap_err();
+        let wrong_key = run("SELECT bogus_private_label FROM data").unwrap_err();
+        assert_eq!(no_file, QUERY_PATH);
+        assert_eq!(wrong_key, QUERY_FIELDS);
+        for hint in [no_file, wrong_key, TABLE_QUERY] {
+            assert_eq!(super::super::trusted_hint(Some(hint)), Some(hint));
+            assert!(!hint.contains("bogus_private_label"));
+        }
+        assert!(super::super::trusted_hint(Some("no such column: bogus_private_label")).is_none());
+        assert!(query("SELECT 1", None, &mut Budget::new()).is_ok());
+        assert_eq!(run("SELECT 1.5 FROM data").unwrap_err(), CELLS);
+    }
+
+    #[test]
     fn windows_and_labels_preserve_group_identity() {
         let r=run("WITH s AS (SELECT key,n,lag(n) OVER (PARTITION BY key ORDER BY stamp) AS prev FROM data) SELECT key,sum(n-coalesce(prev,0)) FROM s GROUP BY key ORDER BY key").unwrap();
         assert_eq!(json::stringify(&r), r#"[["007",7],["b",2]]"#);
@@ -335,6 +373,36 @@ mod tests {
             "SELECT 1; SELECT 2",
         ] {
             assert!(run(expr).is_err(), "{expr}");
+        }
+    }
+
+    #[test]
+    fn query_literal_records_preserves_identifiers_nulls_order_and_authorization() {
+        let src = br#"A [key,flag] example. Rows: [{"k":"005","n":-5,"a":true,"t":"quote\"[]"},{"n":null,"a":false,"k":"2","t":"[x]"}]"#;
+        let test = |expr| query(expr, Some(("spec.md", src)), &mut Budget::new());
+        let result = test("SELECT k, a, coalesce(n,8) FROM data ORDER BY rowid").unwrap();
+        assert_eq!(json::stringify(&result), r#"[["005",1,-5],["2",0,8]]"#);
+        let rows = test("SELECT k, n FROM data ORDER BY rowid").unwrap();
+        assert_eq!(json::stringify(&rows), r#"[["005",-5],["2",null]]"#);
+        assert!(valid_rows(&rows, false));
+        assert!(!valid_rows(&rows, true));
+        assert!(test("SELECT name FROM sqlite_schema").is_err());
+        assert!(test("SELECT * FROM data; DROP TABLE data").is_err());
+        for s in [
+            r#"[{"x":3.4}]"#,
+            r#"[{"x":9223372036854775808}]"#,
+            r#"[{"x":0},{"y":1}]"#,
+            r#"[{"a":1,"A":2}]"#,
+            r#"[{"a":[1,2]}]"#,
+        ] {
+            assert!(
+                query(
+                    "SELECT count(*) FROM data",
+                    Some(("log.json", s.as_bytes())),
+                    &mut Budget::new()
+                )
+                .is_err()
+            );
         }
     }
 

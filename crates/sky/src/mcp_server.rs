@@ -27,6 +27,7 @@ use crate::live_log;
 use crate::sha256;
 
 mod jobs;
+mod prepared;
 mod review;
 
 mod schema;
@@ -536,6 +537,18 @@ fn handle_tool_call(
             }
             let (ident, task, _) = submission_from_arguments(name, args)?;
             submit_job(shared, &mut guard, &ident, &task)?;
+            // A standalone submit acknowledgement must survive immediate EOF.
+            // wait_while releases the state lock during startup. The worker
+            // notifies on ownership transfer and on every terminal failure.
+            if matches!(guard.launcher, Launcher::Standalone(_)) {
+                guard = shared
+                    .1
+                    .wait_while(guard, |state| {
+                        let job = &state.jobs[&ident];
+                        !job.worker_owned && job.final_receipt.is_none()
+                    })
+                    .unwrap();
+            }
             Ok(job_status_json(&guard.jobs[&ident], &install))
         }
         "sky_status" => {
@@ -661,7 +674,7 @@ fn cancel_notification(
 }
 
 pub fn serve(policy_path: &Path, policy_sha: &str) -> i32 {
-    serve_with(policy_path, policy_sha, Launcher::Package, false)
+    serve_with(policy_path, policy_sha, Launcher::Package, false, None)
 }
 
 pub fn serve_standalone(policy_path: &Path, policy_sha: &str, binary: PathBuf) -> i32 {
@@ -679,7 +692,27 @@ pub fn serve_standalone_with_replies(
         policy_sha,
         Launcher::Standalone(binary),
         compact_replies,
+        None,
     )
+}
+
+/// Bind this server to one operator-authored, content-addressed request.
+/// Starting the server does not submit the request or apply any changes.
+pub fn serve_standalone_prepared(
+    policy_path: &Path,
+    policy_sha: &str,
+    binary: PathBuf,
+    request_path: &Path,
+    request_sha: &str,
+) -> Result<i32, String> {
+    let request = prepared::Request::load(request_path, request_sha, policy_sha)?;
+    Ok(serve_with(
+        policy_path,
+        policy_sha,
+        Launcher::Standalone(binary),
+        true,
+        Some(request),
+    ))
 }
 
 pub fn verify_standalone(path: &Path, sha: &str, binary: PathBuf) -> Result<JsonValue, String> {
@@ -691,6 +724,7 @@ fn serve_with(
     policy_sha: &str,
     launcher: Launcher,
     compact_replies: bool,
+    prepared: Option<prepared::Request>,
 ) -> i32 {
     // Policy and installation pins are checked at startup. The worker binary
     // digest is deferred until a job is admitted, so read-only sessions
@@ -705,6 +739,14 @@ fn serve_with(
             return 2;
         }
     };
+    if prepared.is_some()
+        && ["parent_feedback", "handoff_only"]
+            .iter()
+            .any(|key| policy.raw.get(key).and_then(JsonValue::as_bool) == Some(true))
+    {
+        eprintln!("Prepared requests require a fixed single-task policy without parent feedback");
+        return 2;
+    }
     let prefix_len = policy_sha.len().min(24);
     let root = PathBuf::from(&policy.installation)
         .join("runs")
@@ -736,6 +778,14 @@ fn serve_with(
             return 2;
         }
     };
+    if let Some(request) = &prepared
+        && jobs
+            .get(&request.id)
+            .is_some_and(|job| job.task != request.task)
+    {
+        eprintln!("Prepared request conflicts with an existing task");
+        return 2;
+    }
     let shared = Arc::new((
         Mutex::new(ServerState {
             launcher,
@@ -805,6 +855,7 @@ fn serve_with(
     let stdin = io::stdin();
     let stdout: SharedOutput = Arc::new(Mutex::new(io::stdout()));
     let mut reader = io::BufReader::new(stdin.lock());
+    let mut compact_replies = compact_replies;
     let mut initialized = false;
     let mut client_guide = ClientGuide::Codex;
     let mut terminal_jobs: BTreeMap<String, String> = BTreeMap::new();
@@ -840,12 +891,14 @@ fn serve_with(
                         .and_then(JsonValue::as_str),
                 );
                 if !initialized {
-                    client_guide = ClientGuide::from_initialize(&request.params);
+                    client_guide = ClientGuide::negotiate(&request.params, &mut compact_replies);
                     initialized = true;
                 }
                 let instructions = {
                     let guard = shared.0.lock().unwrap();
-                    if guard
+                    if prepared.is_some() {
+                        "Call sky_run with {} once for the operator-prepared task. Await SUCCEEDED before delivery. No retries or auto-apply.".to_owned()
+                    } else if guard
                         .policy
                         .raw
                         .get("handoff_only")
@@ -862,7 +915,7 @@ fn serve_with(
                     {
                         "Read sky_policy.".to_owned()
                     } else {
-                        client_guide.terminal("Delegate only through Sky. For one task call sky_run once. For related fixes use sky_run_plan once. Await the terminal result. No hidden retries. Parent bypass prevention is not established.")
+                        client_guide.terminal("Delegate only through Sky. Use sky_run once or sky_run_plan for related fixes. Check the terminal receipt and relevant diff. Expand review for risk, gaps or requirements. No hidden retries. The host controls its own tools.")
                     }
                 };
                 result_response(
@@ -894,7 +947,11 @@ fn serve_with(
             "ping" => result_response(id, JsonValue::Object(vec![])),
             "tools/list" => result_response(
                 id,
-                policy_tools(&shared.0.lock().unwrap().policy, client_guide),
+                if prepared.is_some() {
+                    schema::prepared_tools()
+                } else {
+                    policy_tools(&shared.0.lock().unwrap().policy, client_guide)
+                },
             ),
             "tools/call" => {
                 let tool_name = request
@@ -907,6 +964,20 @@ fn serve_with(
                     .get("arguments")
                     .cloned()
                     .unwrap_or_else(|| JsonValue::Object(vec![]));
+                let tool_args = if let Some(request) = &prepared {
+                    match request.bind(tool_name, &tool_args) {
+                        Ok(args) => args,
+                        Err(error) => {
+                            let response = result_response(id, tool_error_value(error));
+                            if write_response(&stdout, &response).is_err() {
+                                break;
+                            }
+                            continue;
+                        }
+                    }
+                } else {
+                    tool_args
+                };
                 if tool_args.as_object().is_none() {
                     result_response(
                         id,

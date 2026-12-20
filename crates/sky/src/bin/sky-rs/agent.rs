@@ -43,7 +43,7 @@ fn create_registration(base: &Path, opts: &Opts, attached: bool) -> Result<JsonV
     if project.starts_with(&base) || base.starts_with(&project) {
         return Err("Project and installation must be disjoint".into());
     }
-    let engine = engine::resolve(opts.one("engine"), engine::installed(&base).as_deref())?;
+    let engine = engine::for_provider(&base, opts.one("engine"), &config.provider_name)?;
     let checks = opts.all("check");
     if !(1..=selection::MAX_CHECKS).contains(&checks.len()) {
         return Err(format!("Declare 1-{} checks", selection::MAX_CHECKS));
@@ -54,7 +54,7 @@ fn create_registration(base: &Path, opts: &Opts, attached: bool) -> Result<JsonV
             sky::command::host_check_supported(&argv)?;
         }
     }
-    let writes = opts.all("write");
+    let mut writes = opts.all("write");
     let creates = opts.all("create");
     let pinned = opts.all("check-input");
     let reads = opts.all("read");
@@ -76,6 +76,15 @@ fn create_registration(base: &Path, opts: &Opts, attached: bool) -> Result<JsonV
         opts.flag("exclude-media"),
         &build,
     )?;
+    // Resolve against the registration snapshot, not a second read of the
+    // directory. Discovery excludes pinned checks from both source set modes.
+    if let Some(literal) = opts.one("session-edit-contains") {
+        writes.push(selected.unique_match(&reads, literal)?);
+    } else if opts.one("max-changed-files").is_some() {
+        for name in &reads {
+            selected.source_text(name)?;
+        }
+    }
     let scope = selection::validate_scope(&project, &selected, &writes, &creates, scoped)?;
     let mut check_inputs = Vec::new();
     for name in pinned.into_iter().collect::<BTreeSet<_>>() {
@@ -131,6 +140,18 @@ fn create_registration(base: &Path, opts: &Opts, attached: bool) -> Result<JsonV
     if scoped {
         util::set_field(&mut policy, "scoped_inputs", strings(&names));
     }
+    // Set internally by a source_set without a literal target.
+    if let Some(raw) = opts.one("max-changed-files") {
+        if !scoped {
+            return Err("--max-changed-files requires --scoped".into());
+        }
+        let limit = raw
+            .parse::<u64>()
+            .ok()
+            .filter(|n| (1..=64).contains(n))
+            .ok_or("Invalid --max-changed-files")?;
+        util::set_field(&mut policy, "max_changed_files", n(limit));
+    }
     if opts.flag("exclude-media") {
         util::set_field(&mut policy, "exclude_media", JsonValue::Bool(true));
     }
@@ -185,25 +206,18 @@ fn create_registration(base: &Path, opts: &Opts, attached: bool) -> Result<JsonV
         util::write_new(&path, bytes.as_bytes(), 0o600)?;
     }
     verify_standalone(&path, &sha, exe.clone())?;
-    registration(
-        &path,
-        &sha,
-        &exe,
-        if config.chatgpt {
-            ""
-        } else {
-            &config.api_key_env
-        },
-    )
+    registration(&path, &sha, &exe, &config.client_env())
 }
 
 pub(super) fn registration(
     path: &Path,
     sha: &str,
     exe: &Path,
-    key_env: &str,
+    env_vars: &[String],
 ) -> Result<JsonValue, String> {
     let path = path.to_str().ok_or("Non-Unicode policy path")?;
+    let mut env_vars = env_vars.to_vec();
+    super::registration::forward_privacy_flags(&mut env_vars);
     let args = [
         "serve",
         "--standalone",
@@ -224,14 +238,7 @@ pub(super) fn registration(
                     s(exe.to_str().ok_or("Non-Unicode executable path")?),
                 ),
                 ("args", JsonValue::Array(args.into_iter().map(s).collect())),
-                (
-                    "env_vars",
-                    JsonValue::Array(if key_env.is_empty() {
-                        vec![]
-                    } else {
-                        vec![s(key_env)]
-                    }),
-                ),
+                ("env_vars", strings(&env_vars)),
                 ("startup_timeout_sec", n(20)),
                 (
                     "tool_timeout_sec",

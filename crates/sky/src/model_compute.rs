@@ -17,12 +17,16 @@ mod input;
 mod packed;
 #[path = "model_compute_rotation.rs"]
 mod rotation;
+#[path = "model_compute_selection.rs"]
+mod selection;
+pub(crate) use selection::route_update_conflict;
 #[path = "model_compute_sql.rs"]
 mod sql;
 
 type R<T> = Result<T, &'static str>;
 type EvalResult<T> = Result<T, Cow<'static, str>>;
 const SYNTAX: &str = "Invalid formula. Use name=expression; ...; final_expression.";
+const MISSING_DATA: &str = "The variable data is not bound. Include the granted file path in this code_compute call. Each call starts with fresh variables.";
 const TYPE: &str = "Invalid value, index, function, or number of arguments.";
 const MATH: &str = "Integer overflow or division by zero.";
 const LIMIT: &str = "Calculation exceeds the size, depth, or operation limit.";
@@ -59,6 +63,7 @@ const BINDING: &str = "let(name,value,body) needs a variable name other than x, 
 const MESSAGES: &[&str] = &[
     SYNTAX,
     TYPE,
+    MISSING_DATA,
     MATH,
     LIMIT,
     INPUT,
@@ -81,6 +86,9 @@ const MESSAGES: &[&str] = &[
     BINDING,
     packed::FORM,
     rotation::FORM,
+    selection::FORM,
+    selection::TABLE,
+    selection::SIZE,
     sql::QUERY,
     sql::FORM,
     sql::JSON_FORM,
@@ -88,6 +96,13 @@ const MESSAGES: &[&str] = &[
     sql::RESULT_SIZE,
     sql::WORK,
     sql::COLUMNS,
+    sql::TABLE_QUERY,
+    sql::QUERY_PATH,
+    sql::QUERY_FIELDS,
+    sql::OBJECT_FORM,
+    sql::SOURCE_FORM,
+    input::TRAILING_ARRAY,
+    input::RECORDS,
 ];
 
 pub(crate) fn trusted_hint(message: Option<&str>) -> Option<&str> {
@@ -154,6 +169,10 @@ pub(crate) fn dispatch(session: &mut Session, id: &str, args: &J) -> J {
     }
     let mut receipt = Vec::new();
     let mut vars = BTreeMap::new();
+    let selection = selection::requested(expr);
+    if selection && path.is_none() {
+        return invalid(selection::FORM);
+    }
     let query = sql::is_query(expr);
     let mut tabular = (query && path.is_none()).then(|| sql::query(expr, None, &mut budget));
     if let Some(path) = path {
@@ -168,7 +187,14 @@ pub(crate) fn dispatch(session: &mut Session, id: &str, args: &J) -> J {
                 return error_response(Some(id), "INTEGRITY_ERROR");
             }
         };
-        if query {
+        if selection {
+            tabular = Some(selection::evaluate(
+                expr,
+                path,
+                &snapshot.bytes,
+                &mut budget,
+            ));
+        } else if query {
             tabular = Some(sql::query(expr, Some((path, &snapshot.bytes)), &mut budget));
         } else {
             match input::load(path, &snapshot.bytes, &mut budget) {
@@ -200,6 +226,7 @@ enum Value {
     Text(Rc<str>),
     List(Rc<[Value]>, usize),
     Row(Rc<BTreeMap<Rc<str>, Value>>, usize),
+    Null,
     Other,
 }
 
@@ -537,6 +564,7 @@ impl Eval<'_, '_> {
                 "x" => frame.x.cloned().ok_or(TYPE.into()),
                 "acc" => frame.acc.cloned().ok_or(TYPE.into()),
                 "i" => frame.i.map(|v| Value::Int(v as i128)).ok_or(TYPE.into()),
+                "data" => self.vars.get("data").cloned().ok_or(MISSING_DATA.into()),
                 key => self.vars.get(key).cloned().ok_or(TYPE.into()),
             },
             Expr::Index(v, k) => self.eval(*v, frame, d)?.index(&self.eval(*k, frame, d)?),
@@ -609,6 +637,25 @@ impl Eval<'_, '_> {
                     Ok(Value::Int(a ^ b))
                 }
                 ("len", [v]) => Ok(Value::Int(self.eval(*v, frame, d)?.list()?.len() as i128)),
+                ("zeros", [size]) => {
+                    let size = self.eval(*size, frame, d)?.int()?;
+                    let n = usize::try_from(size).map_err(|_| LIST_SIZE)?;
+                    self.budget.cells(n)?;
+                    Ok(list(vec![Value::Int(0); n])?)
+                }
+                ("min" | "max", [first, rest @ ..]) if !rest.is_empty() => {
+                    let mut best = self.eval(*first, frame, d)?.int()?;
+                    self.budget.charge(rest.len())?;
+                    for arg in rest {
+                        let next = self.eval(*arg, frame, d)?.int()?;
+                        best = if *f == "min" {
+                            best.min(next)
+                        } else {
+                            best.max(next)
+                        };
+                    }
+                    Ok(Value::Int(best))
+                }
                 ("sum" | "min" | "max", [v]) => {
                     let value = self.eval(*v, frame, d)?;
                     let items = value.list()?;
@@ -635,6 +682,28 @@ impl Eval<'_, '_> {
                     let k = list_index(&self.eval(*k, frame, d)?, len)?;
                     let item = self.eval(*new, frame, d)?;
                     set_item(v, k, item, self.budget)
+                }
+                // Vector recurrence: the row remains x and every cell reads
+                // the same immutable previous state. No nested map capture.
+                ("foldmap", [v, init, body]) => {
+                    let rows = self.eval(*v, frame, d)?;
+                    let mut acc = self.eval(*init, frame, d)?;
+                    let width = acc.list()?.len();
+                    for x in rows.list()? {
+                        self.budget.charge(1)?;
+                        self.budget.cells(width)?;
+                        let mut next = Vec::with_capacity(width);
+                        for i in 0..width {
+                            let cell = Frame {
+                                x: Some(x),
+                                i: Some(i),
+                                acc: Some(&acc),
+                            };
+                            next.push(self.eval(*body, &cell, d)?);
+                        }
+                        acc = list(next)?;
+                    }
+                    Ok(acc)
                 }
                 ("fold", [v, init, body]) => {
                     let v = self.eval(*v, frame, d)?;
@@ -814,6 +883,8 @@ pub(crate) fn validate_success(call: &crate::stream_turn::ToolCall, result: &J) 
         path.is_none() && rotation::evaluate(expr).as_ref() == Ok(value)
     } else if packed::requested(expr) {
         path.is_none() && packed::pack(expr).as_ref() == Ok(value)
+    } else if selection::requested(expr) {
+        path.is_some() && selection::valid_answer(expr, value)
     } else if sql::is_query(expr) {
         sql::valid_rows(value, path.is_none())
     } else {
@@ -862,6 +933,63 @@ mod tests {
         ] {
             assert_eq!(json::stringify(&run(expr).unwrap()), want, "{expr}");
         }
+    }
+
+    #[test]
+    fn unbound_data_explains_how_to_supply_a_source_on_each_call() {
+        let expr = "max(foldmap(data,zeros(2),acc[i]+x[i]))";
+        assert_eq!(run(expr), Err(MISSING_DATA.into()));
+        assert_eq!(run("data"), Err(MISSING_DATA.into()));
+        let bound = with_file(expr, "metrics.json", b"[[1,8],[6,2]]").unwrap();
+        assert_eq!(bound.as_i64(), Some(10));
+        assert_eq!(run("data=[4,5];sum(data)"), Err(MISSING_DATA.into()));
+        assert_eq!(run("values=[4,5];sum(values)").unwrap().as_i64(), Some(9));
+        assert_eq!(run("metadata"), Err(TYPE.into()));
+        assert_eq!(trusted_hint(Some(MISSING_DATA)), Some(MISSING_DATA));
+        assert_eq!(trusted_hint(Some(TYPE)), Some(TYPE));
+    }
+
+    #[test]
+    fn foldmap_updates_each_vector_from_one_snapshot() {
+        for (expr, expected) in [
+            ("foldmap([1,2,4],zeros(4),if(i==0,x,acc[i-1]))", "[4,2,1,0]"),
+            ("foldmap([[3,2],[5,4]],zeros(2),acc[i]+x[i])", "[8,6]"),
+            ("foldmap([],range(3),1/0)", "[0,1,2]"),
+            ("foldmap([0],[],1/0)", "[]"),
+        ] {
+            assert_eq!(json::stringify(&run(expr).unwrap()), expected);
+        }
+        assert!(run("foldmap([1],0,x)").is_err());
+        assert!(run("foldmap(1,[0],x)").is_err());
+        assert_eq!(
+            run("foldmap(range(128),zeros(1024),1)"),
+            Err(CELL_LIMIT.into())
+        );
+        assert!(run("foldmap(range(100),[0],acc)").is_err());
+    }
+
+    #[test]
+    fn worksheet_extrema_and_zero_state_are_bounded() {
+        assert_eq!(
+            json::stringify(&run("[min(8,-1,7),max(-8,-5),max([1,4]),sum(zeros(0))]").unwrap()),
+            "[-1,-5,4,0]"
+        );
+        assert_eq!(
+            json::stringify(&run("fold([3,5,4],zeros(2),set(acc,i%2,max(acc[i%2],x)))").unwrap()),
+            "[4,5]"
+        );
+        for bad in [
+            "min()",
+            "min([])",
+            "max(1)",
+            "max(1,[2])",
+            "max(5,1/0)",
+            "zeros(-1)",
+            "zeros(2049)",
+        ] {
+            assert!(run(bad).is_err(), "{bad}");
+        }
+        assert_eq!(run("map(range(128),zeros(1024))"), Err(CELL_LIMIT.into()));
     }
 
     #[test]
@@ -980,6 +1108,21 @@ mod tests {
     }
 
     #[test]
+    fn revised_record_query_filters_before_ranking_and_totals_only_survivors() {
+        let data = b"sku,seq,at,state,units\nz,1,7,live,90\nb,2,2,live,-3\nb,2,4,live,5\na,2,3,void,6\na,1,4,live,11\nc,1,2,live,8\nc,3,8,void,4\nc,4,4,draft,0\n";
+        let query = "WITH versions AS (
+            SELECT sku, state, units, ROW_NUMBER() OVER (
+                PARTITION BY sku ORDER BY seq DESC, at DESC
+            ) AS rn FROM data WHERE at <= 4 AND state != 'draft'
+        ) SELECT sku, units, SUM(units) OVER () FROM versions
+          WHERE rn = 1 AND state != 'void' ORDER BY sku";
+        assert_eq!(
+            sql::query(query, Some(("ledger.csv", data)), &mut Budget::new()).unwrap(),
+            json::parse(r#"[["b",5,13],["c",8,13]]"#).unwrap()
+        );
+    }
+
+    #[test]
     fn oversized_sql_result_reports_the_bound_and_accepts_an_aggregate() {
         let csv = format!("qty\n{}", "1\n".repeat(129));
         let input = Some(("rows.csv", csv.as_bytes()));
@@ -1004,6 +1147,52 @@ mod tests {
             with_file("sum(data.items)", "input.json", bytes).unwrap(),
             J::Number("10".into())
         );
+    }
+
+    #[test]
+    fn literal_array_selection_is_anchored_and_uses_the_same_limits() {
+        for text in [
+            "[1,2]",
+            "Plan [a,b]. Costs: [1,2]\n",
+            "values = [1,2]",
+            "Ввод\n [1,2]",
+        ] {
+            assert_eq!(
+                with_file("sum(data)", "brief.txt", text.as_bytes()).unwrap(),
+                J::Number("3".into())
+            );
+        }
+        let text = br#"text: [{"n":7,"s":"[\\] \"x\""},{"n":5,"s":"]"}]"#;
+        assert_eq!(
+            with_file("sum(map(data,x.n))", "readme.md", text).unwrap(),
+            J::Number("12".into())
+        );
+        for s in [
+            "[1,2] extra",
+            "row: [[1,2]",
+            "[3] then: [oops]",
+            "f(x)[1,2]",
+            "x: [1,]",
+        ] {
+            assert_eq!(
+                with_file("len(data)", "readme.md", s.as_bytes()),
+                Err(input::TRAILING_ARRAY.into()),
+                "{s}"
+            );
+        }
+        assert_eq!(
+            with_file("len(data)", "readme.rs", b"[5]"),
+            Err(INPUT.into())
+        );
+        assert_eq!(
+            with_file("len(data)", "big.txt", &vec![b'a'; SOURCE_BYTES + 1]),
+            Err(SOURCE_SIZE.into())
+        );
+        assert_eq!(
+            trusted_hint(Some(input::TRAILING_ARRAY)),
+            Some(input::TRAILING_ARRAY)
+        );
+        assert_eq!(trusted_hint(Some("untrusted")), None);
     }
 
     #[test]
@@ -1070,7 +1259,7 @@ mod tests {
             run(&format!("{}1{}", "(".repeat(40), ")".repeat(40))),
             Err(DEPTH_LIMIT.into())
         );
-        for expr in ["eval(7)", "open(1)", "data", "acc"] {
+        for expr in ["eval(7)", "open(1)", "acc"] {
             assert_eq!(run(expr), Err(TYPE.into()));
         }
         assert_eq!(run("range(129)"), Err(NUMBERS.into()));

@@ -5,6 +5,9 @@
 //! Canonical evidence uses sorted keys. Provider requests retain insertion order.
 use super::JsonValue;
 
+mod bounded;
+pub(crate) use bounded::{EncodedString, stringify_as_escaped_string_bounded};
+
 // Only ASCII bytes need escaping. A match always falls on a UTF-8 boundary.
 #[inline]
 fn escape(byte: u8) -> Option<&'static str> {
@@ -21,13 +24,94 @@ fn escape(byte: u8) -> Option<&'static str> {
     }
 }
 
+/// Borrow-free lane-exact zero-byte detector: bit 7 is set in lane `k` iff
+/// lane `k` of `x` is `0x00`, with zero cross-lane carries/borrows.
+#[inline]
+fn exact_zero_mask(x: u64) -> u64 {
+    const M7F: u64 = 0x7F7F_7F7F_7F7F_7F7F;
+    !(((x & M7F) + M7F) | x | M7F)
+}
+
+/// Lane-exact bitmask with bit 7 set in EVERY lane containing a byte that
+/// requires JSON escaping (`< 0x20`, `"` or `\`). Safe for draining all set
+/// lanes via `mask &= mask - 1` or counting via `count_ones()`.
+#[inline]
+pub(super) fn exact_escape_mask(word: u64) -> u64 {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const E0: u64 = 0xE0E0_E0E0_E0E0_E0E0;
+    let lt_20 = exact_zero_mask(word & E0);
+    let eq_q = exact_zero_mask(word ^ ((b'"' as u64) * LO));
+    let eq_bs = exact_zero_mask(word ^ ((b'\\' as u64) * LO));
+    lt_20 | eq_q | eq_bs
+}
+
+/// Find the first byte at or after `i` that is `< 0x20`, `"` or `\`.
+#[inline]
+pub(super) fn find_next_escape(bytes: &[u8], mut i: usize) -> Option<usize> {
+    let len = bytes.len();
+    while i + 8 <= len {
+        let word = u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
+        let mask = exact_escape_mask(word);
+        if mask != 0 {
+            return Some(i + (mask.trailing_zeros() >> 3) as usize);
+        }
+        i += 8;
+    }
+    while i < len {
+        let b = bytes[i];
+        if b < 0x20 || b == b'"' || b == b'\\' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
 /// Exact wire bytes, including both quotes. Stop as soon as the budget is exceeded.
 pub fn escaped_len(text: &str, budget: usize) -> Option<usize> {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const E0: u64 = 0xE0E0_E0E0_E0E0_E0E0;
+
     let mut left = budget.checked_sub(2)?.checked_sub(text.len())?;
-    for &byte in text.as_bytes() {
-        if let Some(code) = escape(byte) {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+
+    while i + 8 <= len {
+        let word = u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
+        let lt_20 = exact_zero_mask(word & E0);
+        let eq_q = exact_zero_mask(word ^ ((b'"' as u64) * LO));
+        let eq_bs = exact_zero_mask(word ^ ((b'\\' as u64) * LO));
+        let extra = if lt_20 == 0 {
+            (eq_q | eq_bs).count_ones() as usize
+        } else {
+            let eq_nl = exact_zero_mask(word ^ ((b'\n' as u64) * LO));
+            if lt_20 == eq_nl {
+                (eq_nl | eq_q | eq_bs).count_ones() as usize
+            } else {
+                let mut e = (eq_q | eq_bs).count_ones() as usize;
+                let mut m = lt_20;
+                while m != 0 {
+                    let lane = (m.trailing_zeros() >> 3) as usize;
+                    let b = bytes[i + lane];
+                    e += match b {
+                        8 | 9 | 10 | 12 | 13 => 1,
+                        _ => 5,
+                    };
+                    m &= m - 1;
+                }
+                e
+            }
+        };
+        left = left.checked_sub(extra)?;
+        i += 8;
+    }
+
+    while i < len {
+        if let Some(code) = escape(bytes[i]) {
             left = left.checked_sub(if code.is_empty() { 5 } else { 1 })?;
         }
+        i += 1;
     }
     Some(budget - left)
 }
@@ -64,23 +148,57 @@ pub fn encoded_len(value: &JsonValue, budget: usize, depth_left: usize) -> Optio
     Some(budget - left)
 }
 
-pub(crate) fn escape_str_into(text: &str, out: &mut String) {
+#[inline]
+fn write_escape_byte(byte: u8, out: &mut String) {
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    out.push('"');
-    let mut start = 0;
-    for (i, &byte) in text.as_bytes().iter().enumerate() {
-        let Some(code) = escape(byte) else {
-            continue;
-        };
-        out.push_str(&text[start..i]);
-        if code.is_empty() {
+    match byte {
+        b'"' => out.push_str("\\\""),
+        b'\\' => out.push_str("\\\\"),
+        8 => out.push_str("\\b"),
+        9 => out.push_str("\\t"),
+        10 => out.push_str("\\n"),
+        12 => out.push_str("\\f"),
+        13 => out.push_str("\\r"),
+        _ => {
             out.push_str("\\u00");
             out.push(HEX[(byte >> 4) as usize] as char);
             out.push(HEX[(byte & 15) as usize] as char);
-        } else {
-            out.push_str(code);
         }
-        start = i + 1;
+    }
+}
+
+pub(crate) fn escape_str_into(text: &str, out: &mut String) {
+    out.push('"');
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut start = 0;
+    let mut i = 0;
+    while i + 8 <= len {
+        let word = u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
+        let mut mask = exact_escape_mask(word);
+        if mask != 0 {
+            while mask != 0 {
+                let pos = i + (mask.trailing_zeros() >> 3) as usize;
+                if pos > start {
+                    out.push_str(&text[start..pos]);
+                }
+                write_escape_byte(bytes[pos], out);
+                start = pos + 1;
+                mask &= mask - 1;
+            }
+        }
+        i += 8;
+    }
+    while i < len {
+        let byte = bytes[i];
+        if byte < 0x20 || byte == b'"' || byte == b'\\' {
+            if i > start {
+                out.push_str(&text[start..i]);
+            }
+            write_escape_byte(byte, out);
+            start = i + 1;
+        }
+        i += 1;
     }
     out.push_str(&text[start..]);
     out.push('"');
@@ -134,61 +252,47 @@ pub(crate) fn write_request(value: &JsonValue, out: &mut String) {
     write_value::<false>(value, out)
 }
 
+fn min_encoded_len(value: &JsonValue, depth_left: usize) -> Option<usize> {
+    Some(match value {
+        JsonValue::Null | JsonValue::Bool(true) => 4,
+        JsonValue::Bool(false) => 5,
+        JsonValue::Number(n) => n.len(),
+        JsonValue::String(text) => text.len().saturating_add(2),
+        JsonValue::Array(items) => {
+            let mut total = 2usize.saturating_add(items.len().saturating_sub(1));
+            for item in items {
+                total = total.saturating_add(min_encoded_len(item, depth_left.checked_sub(1)?)?);
+            }
+            total
+        }
+        JsonValue::Object(fields) => {
+            let mut total = 2usize
+                .saturating_add(fields.len().saturating_sub(1))
+                .saturating_add(fields.len());
+            for (key, item) in fields {
+                total = total
+                    .saturating_add(key.len().saturating_add(2))
+                    .saturating_add(min_encoded_len(item, depth_left.checked_sub(1)?)?);
+            }
+            total
+        }
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn stringify_with_capacity(value: &JsonValue, capacity: usize) -> String {
+    let mut out = String::with_capacity(capacity);
+    write_value::<true>(value, &mut out);
+    out
+}
+
 pub fn stringify(value: &JsonValue) -> String {
-    let mut out = String::new();
+    let min_len = min_encoded_len(value, usize::MAX).unwrap_or_default();
+    let cap = min_len.saturating_add(min_len >> 3);
+    let mut out = String::with_capacity(cap);
     write_value::<true>(value, &mut out);
     out
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn nested_keys_preserve_provider_order_and_canonical_sort_is_stable() {
-        let tree = JsonValue::Object(vec![
-            (
-                "z".into(),
-                JsonValue::Object(vec![
-                    ("b".into(), JsonValue::Null),
-                    ("a".into(), JsonValue::Bool(true)),
-                ]),
-            ),
-            ("a".into(), JsonValue::Bool(false)),
-            ("a".into(), JsonValue::Null),
-        ]);
-        let mut wire = String::new();
-        write_request(&tree, &mut wire);
-        assert_eq!(wire, r#"{"z":{"b":null,"a":true},"a":false,"a":null}"#);
-        assert_eq!(
-            stringify(&tree),
-            r#"{"a":false,"a":null,"z":{"a":true,"b":null}}"#
-        );
-        assert_eq!(encoded_len(&tree, wire.len(), 2), Some(wire.len()));
-        assert_eq!(encoded_len(&tree, wire.len(), 1), None);
-    }
-    #[test]
-    fn every_ascii_byte_next_to_unicode_round_trips_at_exact_budget() {
-        for ch in 0u8..=127 {
-            let text = format!("я{}🦀", ch as char);
-            let tree = JsonValue::String(text.clone());
-            let encoded = stringify(&tree);
-            let n = encoded.len();
-            assert_eq!(crate::json::parse(&encoded).unwrap(), tree);
-            assert_eq!(escaped_len(&text, n), Some(n));
-            assert_eq!(escaped_len(&text, n - 1), None);
-            assert_eq!(encoded_len(&tree, n, 0), Some(n));
-        }
-    }
-    #[test]
-    fn containers_account_for_all_delimiters_and_keys() {
-        for raw in [r#"[]"#, r#"{}"#, r#"[null,false,123,{"\"\n":["é",true]}]"#] {
-            let tree = crate::json::parse(raw).unwrap();
-            for budget in 0..=raw.len() + 1 {
-                assert_eq!(
-                    encoded_len(&tree, budget, 64),
-                    (budget >= raw.len()).then_some(raw.len())
-                );
-            }
-        }
-    }
-}
+mod tests;

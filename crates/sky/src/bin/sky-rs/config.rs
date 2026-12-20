@@ -4,9 +4,10 @@
 
 //! `setup` and `doctor` for the draft launcher.
 //!
-//! Local gateways use the core protocol directly. For HTTPS providers the
-//! launcher creates a temporary worker route and retains the upstream key.
+//! The launcher creates a temporary worker route for the configured protocol
+//! and retains the upstream key.
 
+use sky::container_engine::expected_image_architecture;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -15,14 +16,15 @@ use std::time::{Duration, Instant};
 
 use sky::json::JsonValue;
 
-use super::engine;
 use super::provider::{self, Bridge};
 use super::util::{self, n, obj, opt_s, s};
 use super::{Opts, VERSION};
+use super::{accounts, engine, google};
 
 #[derive(Debug, Clone)]
 pub struct ConfigFile {
     pub provider_name: String,
+    pub accounts: Vec<String>,
     pub chatgpt: bool,
     pub(super) turn_seconds: u64,
     pub base_url: String,
@@ -35,10 +37,44 @@ pub struct ConfigFile {
 }
 
 impl ConfigFile {
+    pub fn client_env(&self) -> Vec<String> {
+        match self.provider_name.as_str() {
+            "google" => vec![
+                "SKY_GOOGLE_CLIENT_ID".into(),
+                "SKY_GOOGLE_CLIENT_SECRET".into(),
+            ],
+            "controller" | "chatgpt" | "antigravity" => vec![],
+            _ if !self.accounts.is_empty() => vec![],
+            _ => vec![self.api_key_env.clone()],
+        }
+    }
+
     fn validate(&self) -> Result<(), String> {
+        if self.provider_name == "antigravity" {
+            crate::antigravity::validate_model(&self.model)?;
+        }
+        if self.provider_name == "google" {
+            google::validate(&self.base_url)?
+        }
+        if !self.accounts.is_empty() {
+            accounts::gateway(&self.provider_name)?;
+            if self.accounts.len() > 32
+                || self
+                    .accounts
+                    .iter()
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len()
+                    != self.accounts.len()
+            {
+                return Err("Use up to 32 distinct gateway profiles".into());
+            }
+            for a in &self.accounts {
+                accounts::name(a)?;
+            }
+        }
         let mut worker = self.clone();
         if self.provider_name != "gateway" || self.base_url.starts_with("https://") {
-            provider::endpoint(&self.base_url)?;
+            provider::endpoint(&self.base_url, &self.provider_name)?;
             worker.base_url = "http://127.0.0.1:1/v1".into();
         }
         sky::model_client::Config::parse(&worker.text()).map(|_| ())
@@ -47,6 +83,9 @@ impl ConfigFile {
     pub fn with_model(&self, model: &str) -> Result<Self, String> {
         let mut updated = self.clone();
         updated.model = model.to_owned();
+        if updated.provider_name == "antigravity" {
+            updated.reasoning_effort = crate::antigravity::effort(model).unwrap_or("none").into();
+        }
         updated.model_source = "override";
         updated
             .validate()
@@ -55,8 +94,33 @@ impl ConfigFile {
     }
 
     pub fn worker_route(&self, base: &Path) -> Result<(Self, Option<Bridge>), String> {
+        if self.provider_name == "antigravity" {
+            return Err("Antigravity requires a local scoped agent run".into());
+        }
         let bridge = if self.chatgpt {
             Bridge::chatgpt(base.to_owned(), &self.model, self.turn_seconds)?
+        } else if self.provider_name == "google" {
+            google::validate(&self.base_url)?;
+            Bridge::with_secret(&self.base_url, &self.model, google::token(base)?, "google")?
+        } else if self.provider_name == "controller" {
+            let port = std::env::var("SKY_CONTROLLER_PORT")
+                .ok()
+                .and_then(|v| v.parse::<u16>().ok())
+                .filter(|v| *v != 0)
+                .ok_or("This worker needs an SSH controller")?;
+            Bridge::start(
+                &format!("http://127.0.0.1:{port}/v1"),
+                &self.model,
+                "SKY_CONTROLLER_TOKEN",
+                "controller",
+            )?
+        } else if !self.accounts.is_empty() {
+            Bridge::with_secret(
+                &self.base_url,
+                &self.model,
+                accounts::select(base, self, true)?,
+                &self.provider_name,
+            )?
         } else {
             Bridge::start(
                 &self.base_url,
@@ -67,7 +131,7 @@ impl ConfigFile {
         };
         let mut worker = self.clone();
         // Only the custom/gateway adapter treats "none" as an omitted field.
-        // ChatGPT Responses and the stdio relay forward an explicit "none".
+        // Both Responses adapters and the stdio relay forward an explicit "none".
         worker.omit_none_effort = bridge.omit_none_effort;
         worker.chatgpt = false;
         worker.base_url = bridge.url.clone();
@@ -115,9 +179,22 @@ pub fn parse_text(text: &str) -> Result<ConfigFile, String> {
     let base_url = match (raw.get("provider"), raw.get("upstream_url")) {
         (None, None) => installed_url,
         (Some(kind), None) if kind.as_str() == Some("chatgpt") => "http://127.0.0.1:1/v1".into(),
-        (Some(kind), Some(url)) if matches!(kind.as_str(), Some("custom" | "opencode-go")) => {
+        (Some(kind), Some(url))
+            if matches!(
+                kind.as_str(),
+                Some(
+                    "custom"
+                        | "opencode-go"
+                        | provider::LOOPBACK_RESPONSES
+                        | "google"
+                        | "omniroute"
+                        | "omp"
+                        | "controller"
+                        | "antigravity"
+                )
+            ) =>
+        {
             let url = url.as_str().ok_or("Invalid upstream URL")?;
-            provider::endpoint(url)?;
             url.to_owned()
         }
         _ => return Err("Unsupported provider configuration".into()),
@@ -127,7 +204,15 @@ pub fn parse_text(text: &str) -> Result<ConfigFile, String> {
     }
     // The core config parser is the single validator for routes, key names,
     // model names, token limits and reasoning effort.
-    let config = ConfigFile {
+    let mut config = ConfigFile {
+        accounts: match raw.get("accounts") {
+            None => Vec::new(),
+            Some(JsonValue::Array(items)) => items
+                .iter()
+                .map(|v| v.as_str().map(str::to_owned).ok_or("Invalid account"))
+                .collect::<Result<Vec<_>, _>>()?,
+            _ => return Err("Expected gateway account names".into()),
+        },
         provider_name: raw
             .get("provider")
             .and_then(JsonValue::as_str)
@@ -157,6 +242,13 @@ pub fn parse_text(text: &str) -> Result<ConfigFile, String> {
             .unwrap_or("high")
             .to_string(),
     };
+    // The first adapter always stored the HTTP default "high" even
+    // for a Medium slug. Never upgrade an existing installation on load.
+    if config.provider_name == "antigravity" {
+        config.reasoning_effort = crate::antigravity::effort(&config.model)
+            .unwrap_or("none")
+            .into();
+    }
     config.validate()?;
     Ok(config)
 }
@@ -169,7 +261,7 @@ fn turn_budget(seconds: Option<u64>) -> Result<u64, String> {
     Ok(seconds)
 }
 
-fn create_config(opts: &Opts) -> Result<ConfigFile, String> {
+pub(super) fn create_config(opts: &Opts) -> Result<ConfigFile, String> {
     if opts.flag("chatgpt")
         && ["provider", "base-url", "key-env"]
             .iter()
@@ -177,21 +269,69 @@ fn create_config(opts: &Opts) -> Result<ConfigFile, String> {
     {
         return Err("ChatGPT uses its own fixed issuer and route".into());
     }
+    let kind = opts.one("provider").unwrap_or("");
+    if opts.flag("headless") && !opts.flag("chatgpt") && kind != "google" {
+        return Err("--headless requires Google or ChatGPT".into());
+    }
+    if kind != "google"
+        && (opts.one("google-project").is_some() || opts.one("google-location").is_some())
+    {
+        return Err("Google options require --provider google".into());
+    }
+    if kind == "antigravity" {
+        if ["account", "max-output-tokens"]
+            .iter()
+            .any(|k| opts.one(k).is_some())
+        {
+            return Err("Antigravity manages its own account and output limit".into());
+        }
+    } else if opts.one("agy-bin").is_some() {
+        return Err("--agy-bin requires --provider antigravity".into());
+    }
+    if matches!(kind, "google" | "controller" | "antigravity")
+        && (opts.one("base-url").is_some() || opts.one("key-env").is_some())
+    {
+        return Err("This provider uses its own fixed route".into());
+    }
+    if opts.one("account").is_some() && opts.one("key-env").is_some() {
+        return Err("Choose saved accounts or a gateway environment key".into());
+    }
     let preset = match opts.one("provider") {
         Some("opencode-go") => true,
-        None | Some("custom") => false,
+        None
+        | Some(
+            "custom"
+            | provider::LOOPBACK_RESPONSES
+            | "controller"
+            | "omniroute"
+            | "omp"
+            | "google"
+            | "antigravity",
+        ) => false,
         Some(other) => return Err(format!("Unknown provider: {other}")),
     };
-    let base_url = opts
-        .one("base-url")
-        .unwrap_or(if preset {
-            "https://opencode.ai/zen/go/v1"
-        } else {
-            "http://127.0.0.1:20128/v1"
-        })
-        .to_string();
+    let base_url = match kind {
+        "google" => google::endpoint(
+            opts.one("google-project")
+                .ok_or("Supply --google-project")?,
+            opts.one("google-location").unwrap_or("us-central1"),
+        )?,
+        "controller" | "antigravity" => "http://127.0.0.1:1/v1".to_string(),
+        "omniroute" | "omp" => opts
+            .one("base-url")
+            .unwrap_or(accounts::gateway(kind)?)
+            .to_string(),
+        _ => opts
+            .one("base-url")
+            .unwrap_or(if preset {
+                "https://opencode.ai/zen/go/v1"
+            } else {
+                "http://127.0.0.1:20128/v1"
+            })
+            .to_string(),
+    };
     if opts.one("provider").is_some() {
-        provider::endpoint(&base_url)?;
+        provider::endpoint(&base_url, kind)?;
         if preset && base_url.trim_end_matches('/') != "https://opencode.ai/zen/go/v1" {
             return Err(
                 "Use --provider custom and an explicit --key-env for a different endpoint".into(),
@@ -211,10 +351,29 @@ fn create_config(opts: &Opts) -> Result<ConfigFile, String> {
         .unwrap_or(if preset {
             "OPENCODE_API_KEY"
         } else {
-            "SKY_API_KEY"
+            match kind {
+                "omniroute" => "OMNIROUTE_API_KEY",
+                "omp" => "OMP_AUTH_GATEWAY_TOKEN",
+                "controller" => "SKY_CONTROLLER_TOKEN",
+                _ => "SKY_API_KEY",
+            }
         })
         .to_string();
-    let reasoning_effort = opts.one("reasoning-effort").unwrap_or("high").to_string();
+    let (model, reasoning_effort) = if kind == "antigravity" {
+        let id = match opts.one("reasoning-effort") {
+            Some(level) => crate::antigravity::variant(&model, level)?,
+            None => model,
+        };
+        let level = crate::antigravity::effort(&id)
+            .unwrap_or("none")
+            .to_string();
+        (id, level)
+    } else {
+        (
+            model,
+            opts.one("reasoning-effort").unwrap_or("high").to_string(),
+        )
+    };
     // The output ceiling is what a single model response may spend. A reasoning
     // model charges its thinking against this same budget, so a low default
     // silently starves tasks that need to emit a large file: the reply is cut at
@@ -246,6 +405,7 @@ fn create_config(opts: &Opts) -> Result<ConfigFile, String> {
         None => turn_budget(None)?,
     };
     let config = ConfigFile {
+        accounts: opts.all("account"),
         provider_name: if opts.flag("chatgpt") {
             "chatgpt"
         } else {
@@ -271,14 +431,6 @@ fn create_config(opts: &Opts) -> Result<ConfigFile, String> {
         .validate()
         .map_err(|e| format!("Invalid setup configuration: {e}"))?;
     Ok(config)
-}
-
-fn expected_image_architecture() -> &'static str {
-    if cfg!(target_os = "macos") && cfg!(target_arch = "aarch64") {
-        "arm64"
-    } else {
-        "amd64"
-    }
 }
 
 fn bounded_pipe(mut reader: impl Read) -> std::io::Result<Vec<u8>> {
@@ -384,7 +536,143 @@ fn chatgpt_catalog(base: &Path) -> Result<Vec<String>, String> {
 }
 
 pub fn setup(base: &Path, opts: &Opts) -> Result<JsonValue, String> {
-    setup_with_catalog(base, opts, chatgpt_catalog)
+    if let Some(project) = opts.one("project") {
+        return setup_project_image(base, opts, project);
+    }
+    if opts.flag("headless") {
+        setup_with_catalog(base, opts, |base| {
+            if !credentials_saved(base)? {
+                super::oauth::login_mode(base, false, true)?
+            }
+            super::oauth::models(base)
+        })
+    } else {
+        setup_with_catalog(base, opts, chatgpt_catalog)
+    }
+}
+
+/// Binds an operator-approved container image to one canonical project path
+/// on an already-configured Docker/Podman installation without altering the
+/// installation's default image or model settings.
+fn setup_project_image(base: &Path, opts: &Opts, project_arg: &str) -> Result<JsonValue, String> {
+    if opts.flag("chatgpt")
+        || opts.flag("headless")
+        || [
+            "agy-bin",
+            "account",
+            "google-project",
+            "google-location",
+            "effort",
+        ]
+        .iter()
+        .any(|key| opts.one(key).is_some())
+        || opts.flag("native-sandbox")
+        || opts.one("base-url").is_some()
+        || opts.one("model").is_some()
+        || opts.one("provider").is_some()
+        || opts.one("key-env").is_some()
+        || opts.one("reasoning-effort").is_some()
+        || opts.one("model-turn-seconds").is_some()
+        || opts.one("max-output-tokens").is_some()
+        || opts.one("python").is_some()
+        || opts.one("engine-endpoint").is_some()
+    {
+        return Err(
+            "Project image binding only accepts --project, --image, --pull-image, and matching --engine."
+                .into(),
+        );
+    }
+    let image = opts.one("image").ok_or(
+        "Project image binding requires --image repository@sha256:digest or sha256:digest",
+    )?;
+    super::install::verify(base).map_err(|error| {
+        format!(
+            "Expected an installed Sky prefix at {}: {error}",
+            base.display()
+        )
+    })?;
+    let base_canonical =
+        std::fs::canonicalize(base).map_err(|e| format!("--base does not resolve: {e}"))?;
+    if !base_canonical.join("config.json").exists() {
+        return Err(
+            "Configure the base installation with setup before binding project images.".into(),
+        );
+    }
+    let project = std::fs::canonicalize(project_arg)
+        .map_err(|e| format!("--project does not resolve: {e}"))?;
+    if !project.is_dir() {
+        return Err("--project must be an existing directory".into());
+    }
+    if project == base_canonical
+        || project.starts_with(&base_canonical)
+        || base_canonical.starts_with(&project)
+    {
+        return Err("Project and installation must be disjoint".into());
+    }
+    let project_str = project.to_str().ok_or("Non-Unicode project path")?;
+
+    let engine_path = base_canonical.join("runtime/engine.json");
+    let engine_text = sky::contract::read_control_file(&engine_path)
+        .map_err(|e| format!("Base OCI engine is not configured: {e}"))?;
+    let base_engine = sky::json::parse_control(&engine_text)
+        .map_err(|_| "Invalid base OCI engine configuration".to_string())?;
+    let kind = base_engine
+        .get("engine")
+        .and_then(JsonValue::as_str)
+        .filter(|s| matches!(*s, "docker" | "podman"))
+        .ok_or("Per-project images require a configured docker or podman installation")?;
+    if let Some(requested) = opts.one("engine")
+        && requested != kind
+    {
+        return Err(format!(
+            "Requested --engine {requested} does not match installed engine {kind}"
+        ));
+    }
+    let binary = PathBuf::from(
+        base_engine
+            .get("binary")
+            .and_then(JsonValue::as_str)
+            .ok_or("Missing pinned engine CLI in base engine configuration")?,
+    );
+    let endpoint = base_engine
+        .get("endpoint")
+        .and_then(JsonValue::as_str)
+        .ok_or("Missing engine endpoint in base engine configuration")?;
+
+    let profile =
+        sky::container_engine::provision(kind, &binary, endpoint, image, opts.flag("pull-image"))?;
+    inspect_image_architecture(
+        sky::container_engine::Engine::load(&profile)?.command(),
+        image,
+    )?;
+    let mut doc = util::parse_json(&profile.to_string())?;
+    util::set_field(&mut doc, "project", s(project_str));
+    let image_id = doc
+        .get("image_id")
+        .and_then(JsonValue::as_str)
+        .ok_or("Provisioned OCI profile is missing image_id")?
+        .to_string();
+
+    let projects_dir = base_canonical.join(engine::PROJECT_PROFILES_DIR);
+    util::ensure_dir(&projects_dir, 0o700)?;
+    let target = engine::project_profile_path(&base_canonical, &project)?;
+    let mut bytes = sky::json::stringify(&doc).into_bytes();
+    bytes.push(b'\n');
+    let staged = target.with_extension(format!("json.sky-stage-{}", super::unique_id()));
+    util::write_new(&staged, &bytes, 0o600)?;
+    if let Err(err) = util::atomic_rename(&staged, &target) {
+        let _ = std::fs::remove_file(&staged);
+        return Err(err);
+    }
+
+    Ok(obj(vec![
+        ("ok", JsonValue::Bool(true)),
+        ("version", s(VERSION)),
+        ("project", s(project_str)),
+        ("engine", s(kind)),
+        ("image_id", s(image_id)),
+        ("profile", s(target.display().to_string())),
+    ]))
 }
 
 fn setup_with_catalog(
@@ -425,6 +713,9 @@ fn setup_with_catalog(
         );
     }
     let mut config = create_config(opts)?;
+    if !cfg!(windows) && config.provider_name == "antigravity" && requested == Some("host") {
+        return Err("Antigravity requires isolated Sky checks".into());
+    }
     super::install::verify(base).map_err(|error| {
         format!(
             "Expected an installed Sky prefix at {}: {error}",
@@ -510,7 +801,22 @@ fn setup_with_catalog(
         config.model = super::oauth::select_model(&chatgpt_catalog(base)?, opts.one("model"))?;
         config.validate()?;
     }
-    let saved = config.chatgpt && credentials_saved(base)?;
+    let saved = if config.provider_name == "google" {
+        if crate::oauth_store::Session::open(base)?
+            .profiles()?
+            .get("google")
+            .is_none()
+        {
+            google::login(base, opts.flag("headless"))?;
+        }
+        google::token(base)?;
+        true
+    } else if !config.accounts.is_empty() {
+        accounts::select(base, &config, false)?;
+        true
+    } else {
+        config.chatgpt && credentials_saved(base)?
+    };
     // Python setup contract (beta/sky.py): write config.json LAST, tolerate
     // an identical partial prefix, and unwind everything written if setup
     // fails — a failed setup must not wedge the installation.
@@ -533,6 +839,19 @@ fn setup_with_catalog(
             )?;
         }
 
+        if config.provider_name == "antigravity" {
+            let executable = opts
+                .one("agy-bin")
+                .map(PathBuf::from)
+                .or_else(|| engine::find_executable("agy"))
+                .ok_or("Install agy or supply --agy-bin /absolute/path/to/agy")?;
+            let pin = crate::antigravity::pin(&executable)?;
+            write_setup_item(
+                &base.join("runtime/antigravity.json"),
+                pin.as_bytes(),
+                &mut written,
+            )?;
+        }
         let mut stored = config.to_json_value();
         if config.chatgpt {
             util::set_field(&mut stored, "provider", s("chatgpt"));
@@ -540,6 +859,9 @@ fn setup_with_catalog(
         } else if config.provider_name != "gateway" {
             util::set_field(&mut stored, "provider", s(&config.provider_name));
             util::set_field(&mut stored, "upstream_url", s(&config.base_url));
+        }
+        if !config.accounts.is_empty() {
+            util::set_field(&mut stored, "accounts", util::strings(&config.accounts));
         }
         let mut config_bytes = sky::json::stringify(&stored).into_bytes();
         config_bytes.push(b'\n');
@@ -569,8 +891,17 @@ fn setup_with_catalog(
     ]))
 }
 
-fn disk_free_bytes(base: &Path) -> Option<u64> {
-    util::available_space(base).ok()
+pub(super) fn report_run_disk(out: &mut JsonValue, free: Option<u64>) -> bool {
+    use sky::admission::MIN_RUN_DISK_BYTES;
+    let ready = free.is_some_and(|bytes| bytes >= MIN_RUN_DISK_BYTES);
+    util::set_field(out, "run_disk_ready", JsonValue::Bool(ready));
+    util::set_field(
+        out,
+        "run_disk_free_bytes",
+        free.map(n).unwrap_or(JsonValue::Null),
+    );
+    util::set_field(out, "run_disk_min_bytes", n(MIN_RUN_DISK_BYTES));
+    ready
 }
 
 fn probe_model(base: &Path, config: &ConfigFile) -> Result<(), String> {
@@ -597,7 +928,13 @@ fn probe_model(base: &Path, config: &ConfigFile) -> Result<(), String> {
         .map(|_| ())
 }
 
-fn check_isolation(base: &Path, engine: &str) -> Result<(), String> {
+pub(super) fn check_isolation(
+    base: &Path,
+    engine: &str,
+    oci_profile: &Path,
+    cancel: &AtomicBool,
+    deadline: sky::model_client::Deadline,
+) -> Result<(), String> {
     if engine == "host" {
         return Err(
             "Host checks are unsandboxed; doctor cannot verify worker isolation for --engine host"
@@ -613,7 +950,7 @@ fn check_isolation(base: &Path, engine: &str) -> Result<(), String> {
     util::write_new(&workspace.join("input"), b"sky", 0o600)?;
     match engine {
         #[cfg(target_os = "macos")]
-        "native_macos" => sky::command::probe_macos_sandbox(&root)?,
+        "native_macos" => sky::command::probe_macos_sandbox_until(&root, cancel, deadline)?,
         "docker" | "podman" => {
             let row = sky::sealed::PolicyRow {
                 id: "doctor".into(),
@@ -629,9 +966,9 @@ fn check_isolation(base: &Path, engine: &str) -> Result<(), String> {
             let result = sky::container_engine::execute_profile(
                 &row,
                 &paths,
-                &AtomicBool::new(false),
-                sky::model_client::Deadline::Unlimited,
-                &base.join("runtime/engine.json"),
+                cancel,
+                deadline,
+                oci_profile,
             )?;
             if result.exit_code != Some(0)
                 || result.stdout != "sky"
@@ -654,17 +991,37 @@ pub fn doctor(base: &Path, opts: &Opts) -> Result<(JsonValue, i32), String> {
     let config = load(base)?;
     let availability = engine::detect();
     let installed = engine::installed(base);
-    let key_available = if config.chatgpt {
+    let project = match opts.one("project") {
+        Some(value) => Some(
+            std::fs::canonicalize(value).map_err(|e| format!("--project does not resolve: {e}"))?,
+        ),
+        None => None,
+    };
+    let oci_profile = match &project {
+        Some(proj) => engine::resolve_oci_profile(base, proj)?,
+        None => base.join("runtime/engine.json"),
+    };
+    let resolved_image = engine::profile_image_id(&oci_profile);
+    let project_images = engine::project_bindings(base)?;
+    let controller = config.provider_name == "controller";
+    let agent = config.provider_name == "antigravity";
+    let key_available = if controller || agent {
+        false
+    } else if config.provider_name == "google" {
+        google::token(base).is_ok()
+    } else if !config.accounts.is_empty() {
+        accounts::select(base, &config, false).is_ok()
+    } else if config.chatgpt {
         credentials_saved(base)?
     } else {
         std::env::var_os(&config.api_key_env).is_some_and(|value| !value.is_empty())
     };
-    let free = disk_free_bytes(base);
     let mut out = obj(vec![
         ("ok", JsonValue::Bool(true)),
         ("version", s(VERSION)),
         ("native_core", s("sky-rs")),
         ("engine", opt_s(installed.as_deref())),
+        ("image_id", opt_s(resolved_image.as_deref())),
         ("native_sandbox", JsonValue::Bool(availability.native_macos)),
         (
             "container_required",
@@ -691,19 +1048,29 @@ pub fn doctor(base: &Path, opts: &Opts) -> Result<(JsonValue, i32), String> {
         ("model_route", s("not_checked")),
         ("model_probe_attempts", n(0)),
         ("container_cleanup_verified", JsonValue::Null),
-        (
-            "run_disk_ready",
-            JsonValue::Bool(free.map(|b| b >= 5 * 1024 * 1024 * 1024).unwrap_or(false)),
-        ),
-        (
-            "run_disk_free_bytes",
-            free.map(n).unwrap_or(JsonValue::Null),
-        ),
-        ("run_disk_min_bytes", n(5 * 1024 * 1024 * 1024)),
     ]);
-    let mut ok = free.is_some_and(|bytes| bytes >= 5 * 1024 * 1024 * 1024);
+    if let Some(proj) = &project {
+        util::set_field(&mut out, "project", s(proj.display().to_string()));
+    }
+    if !project_images.is_empty() {
+        let rows = project_images
+            .into_iter()
+            .map(|(proj, image_id)| obj(vec![("project", s(proj)), ("image_id", s(image_id))]))
+            .collect();
+        util::set_field(&mut out, "project_images", JsonValue::Array(rows));
+    }
+    let mut ok = report_run_disk(&mut out, util::available_space(base).ok());
     let selected = installed.as_deref().unwrap_or("");
-    if let Err(error) = check_isolation(base, selected) {
+    if cfg!(windows) && agent && selected == "host" {
+        // No interpreter or external program is allowed for acceptance.
+        util::set_field(&mut out, "check_mode", s("builtin_only"));
+    } else if let Err(error) = check_isolation(
+        base,
+        selected,
+        &oci_profile,
+        &AtomicBool::new(false),
+        sky::model_client::Deadline::Unlimited,
+    ) {
         ok = false;
         util::set_field(&mut out, "engine_error", s(error));
     } else if matches!(selected, "podman" | "docker") {
@@ -713,7 +1080,29 @@ pub fn doctor(base: &Path, opts: &Opts) -> Result<(JsonValue, i32), String> {
             JsonValue::Bool(true),
         );
     }
-    if !key_available {
+    if agent {
+        util::set_field(&mut out, "model_route", s("external_agent"));
+        let readiness = crate::antigravity::executable(base).and_then(|exe| {
+            if opts.flag("check-model") {
+                Err("Antigravity does not support a model-only probe".to_string())
+            } else {
+                crate::antigravity::probe_settings(
+                    &exe,
+                    std::time::Instant::now() + std::time::Duration::from_secs(8),
+                    || false,
+                )
+            }
+        });
+        if let Err(error) = readiness {
+            ok = false;
+            util::set_field(&mut out, "agent_error", s(error));
+        }
+    } else if controller {
+        util::set_field(&mut out, "model_route", s("requires_ssh_controller"));
+        if opts.flag("check-model") {
+            ok = false;
+        }
+    } else if !key_available {
         ok = false;
         util::set_field(&mut out, "model_route", s("failed"));
         util::set_field(
@@ -721,11 +1110,13 @@ pub fn doctor(base: &Path, opts: &Opts) -> Result<(JsonValue, i32), String> {
             "model_error",
             s(if config.chatgpt {
                 "Missing ChatGPT session".to_string()
+            } else if config.provider_name == "google" || !config.accounts.is_empty() {
+                "Missing or invalid login profile".to_string()
             } else {
                 format!("Missing API key in {}", config.api_key_env)
             }),
         );
-    } else if opts.flag("check-model") || config.chatgpt {
+    } else if ok && (opts.flag("check-model") || config.chatgpt) {
         match probe_model(base, &config) {
             Ok(()) => util::set_field(
                 &mut out,
@@ -788,6 +1179,9 @@ pub fn set_output_tokens(base: &Path, opts: &Opts) -> Result<JsonValue, String> 
     let current =
         util::read_text(&path, 1_048_576).map_err(|e| format!("Sky setup is incomplete: {e}"))?;
     let mut doc = util::parse_json(&current)?;
+    if util::get_str(&doc, "provider") == Some("antigravity") {
+        return Err("Antigravity manages its own output limit".into());
+    }
     let previous = doc
         .get("max_output_tokens")
         .and_then(JsonValue::as_u64)
@@ -828,6 +1222,31 @@ pub fn set_output_tokens(base: &Path, opts: &Opts) -> Result<JsonValue, String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn run_disk_report_matches_admission_including_unknown_space() {
+        let minimum = sky::admission::MIN_RUN_DISK_BYTES;
+        for (free, ready) in [
+            (None, false),
+            (Some(minimum - 1), false),
+            (Some(minimum), true),
+        ] {
+            let mut out = obj(vec![]);
+            assert_eq!(report_run_disk(&mut out, free), ready);
+            assert_eq!(
+                out.get("run_disk_ready").and_then(JsonValue::as_bool),
+                Some(ready)
+            );
+            assert_eq!(
+                out.get("run_disk_min_bytes").and_then(JsonValue::as_u64),
+                Some(minimum)
+            );
+            assert_eq!(
+                out.get("run_disk_free_bytes"),
+                Some(&free.map(n).unwrap_or(JsonValue::Null))
+            );
+        }
+    }
 
     #[test]
     fn chatgpt_setup_reports_credentials_saved_by_first_session() {
@@ -891,6 +1310,23 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn legacy_agy_uses_the_pinned_variant_over_the_http_default() {
+        let config = parse_text(
+            r#"{
+          "provider":"antigravity", "model":"gemini-4-neon-medium",
+          "base_url":"http://127.0.0.1:1/v1", "upstream_url":"http://127.0.0.1:1/v1",
+          "api_key_env":"SKY_API_KEY", "max_output_tokens":12000, "reasoning_effort":"high"
+        }"#,
+        )
+        .unwrap();
+        assert_eq!(config.reasoning_effort, "medium");
+        let carbon = config.with_model("gemini-4-carbon-low").unwrap();
+        assert_eq!(carbon.reasoning_effort, "low");
+        assert_eq!(config.model, "gemini-4-neon-medium");
+    }
+
     #[test]
     fn model_turn_budget_requires_chatgpt() {
         let mut opts = Opts::default();
@@ -923,19 +1359,81 @@ mod tests {
     }
 
     #[test]
-    fn image_architecture_matches_python_platform_rule() {
-        let expected = if cfg!(target_os = "macos") && cfg!(target_arch = "aarch64") {
+    fn image_architecture_matches_native_cpu() {
+        let expected = if std::env::consts::ARCH == "aarch64" {
             "arm64"
         } else {
             "amd64"
         };
         assert_eq!(expected_image_architecture(), expected);
     }
+
+    #[test]
+    fn setup_project_rejects_base_flags_and_missing_image() {
+        let mut opts = Opts::default();
+        opts.values.insert("project".into(), vec!["/tmp".into()]);
+        opts.values.insert("model".into(), vec!["m".into()]);
+        opts.values.insert("image".into(), vec!["img".into()]);
+        let err = setup(Path::new("/definitely/not/a/sky/install"), &opts).unwrap_err();
+        assert!(err.contains("Project image binding only accepts"));
+
+        let mut opts = Opts::default();
+        opts.values.insert("project".into(), vec!["/tmp".into()]);
+        let err = setup(Path::new("/definitely/not/a/sky/install"), &opts).unwrap_err();
+        assert!(err.contains("requires --image"));
+    }
 }
 
 #[cfg(test)]
 mod audit_provider_tests {
     use super::*;
+    #[test]
+    fn loopback_responses_setup_is_shared_by_all_client_registrations() {
+        use super::super::registration::{NativeClient, entry};
+        let temp = util::TempDir::new().unwrap();
+        let base = temp.path().join("install");
+        super::super::install::install(&base, None).unwrap();
+        let mut opts = Opts::default();
+        let url = "http://127.0.0.1:9000/nested/v1/";
+        for (k, v) in [
+            ("engine", "host"),
+            ("model", "fixture"),
+            ("provider", "loopback-responses"),
+            ("base-url", url),
+            ("key-env", "SKY_TEST_KEY"),
+            ("reasoning-effort", "medium"),
+        ] {
+            opts.values.insert(k.into(), vec![v.into()]);
+        }
+        setup(&base, &opts).unwrap();
+        let cfg = load(&base).unwrap();
+        assert_eq!(cfg.provider_name, "loopback-responses");
+        assert_eq!(cfg.reasoning_effort, "medium");
+        assert_eq!(cfg.base_url, url);
+        assert_eq!(
+            provider::endpoint(url, &cfg.provider_name).unwrap().path,
+            "/nested/v1/responses"
+        );
+        assert_eq!(
+            provider::endpoint(url, "custom").unwrap().path,
+            "/nested/v1/chat/completions"
+        );
+        let registration = entry(&base).unwrap();
+        assert_eq!(registration.env_vars, ["SKY_TEST_KEY"]);
+        for name in ["pi", "omp", "dsh", "hermes", "opencode", "command-code"] {
+            let client = NativeClient::parse(name).unwrap();
+            let wire = client.config(entry(&base).unwrap(), true).to_string();
+            assert!(wire.contains("SKY_TEST_KEY") && wire.contains("--session-projects"));
+            assert!(wire.contains("--compact-replies") && !wire.contains(url));
+        }
+        let stored = std::fs::read_to_string(base.join("config.json")).unwrap();
+        for remote in ["https://example.test/v1", "http://example.test/v1"] {
+            opts.values.insert("base-url".into(), vec![remote.into()]);
+            assert!(create_config(&opts).is_err());
+            assert!(parse_text(&stored.replace(url, remote)).is_err());
+        }
+    }
+
     #[test]
     fn explicit_custom_provider_keeps_its_identity_and_endpoint() {
         for base_url in [
@@ -956,7 +1454,7 @@ mod audit_provider_tests {
             assert_eq!(config.base_url, base_url);
         }
         for url in ["https://example.test/v1?x=y", "http://example.test/v1"] {
-            assert!(provider::endpoint(url).is_err());
+            assert!(provider::endpoint(url, "custom").is_err());
         }
     }
 }

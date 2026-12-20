@@ -262,3 +262,254 @@ fn archived_task_file_does_not_override_supplied_goal() {
         assert!(system.contains("complete:true"));
     }
 }
+
+#[test]
+fn exact_user_brief_is_sent_once_and_followup_is_kept() {
+    let mut d = draft();
+    let task = "Preserve café and 🙂 exactly, including the final newline.";
+    d.goal = format!("{task}\nVerify the candidate.");
+    d.requirements[0].source = "user".into();
+    d.requirements[0].text = task.into();
+    let input = |text| {
+        J::Object(vec![
+            ("role".into(), J::String("user".into())),
+            ("content".into(), J::String(String::from(text))),
+        ])
+    };
+    let followup = input("Keep the log.");
+    let compiled = compile_briefing_messages(
+        &d,
+        &J::Array(vec![input(task), followup.clone()]),
+        false,
+        &Default::default(),
+    );
+    let items = compiled.as_array().unwrap();
+    assert_eq!(items.len(), 4);
+    assert_eq!(items[2], input(task));
+    assert_eq!(items[3], followup);
+    let brief = items[1].get("content").unwrap().as_str().unwrap();
+    assert_eq!(json::stringify(&compiled).matches(task).count(), 1);
+    assert!(brief.contains(super::USER_TASK));
+    assert_eq!(d.requirements[0].text, task);
+    assert_eq!(d.goal, format!("{task}\nVerify the candidate."));
+    assert!(brief.contains("Verify the candidate."));
+    let other = compile_briefing_messages(
+        &d,
+        &J::Array(vec![input("Different request")]),
+        false,
+        &Default::default(),
+    );
+    assert_eq!(other.as_array().unwrap()[2], input("Different request"));
+    let mut annotated = input(task);
+    if let J::Object(fields) = &mut annotated {
+        fields.push(("name".into(), J::String("reviewer".into())));
+    }
+    let raw = [annotated];
+    assert!(super::scoped_goal(&d, &raw).is_none());
+    d.goal = format!("{task} with more detail");
+    let raw = [input(task)];
+    assert!(super::scoped_goal(&d, &raw).is_none());
+    d.goal = task.into();
+    d.requirements[0].source = "TASK.md".into();
+    assert!(super::scoped_goal(&d, &raw).is_none());
+    d.requirements[0].source = "user".into();
+    d.requirements.push(d.requirements[0].clone());
+    assert!(super::scoped_goal(&d, &raw).is_none());
+}
+
+#[test]
+fn create_hint_only_for_outputs_outside_the_input_catalog() {
+    let mut task = draft();
+    task.inputs = vec!["spec.md".into()];
+    task.write_scope = vec!["page.md".into()];
+    let hint = |task: &Draft| {
+        let compiled =
+            compile_briefing_messages(task, &J::Array(vec![]), false, &Default::default());
+        compiled.as_array().unwrap()[0]
+            .get("content")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .contains("No write target appears in the input list")
+    };
+    assert!(hint(&task));
+    task.inputs.push("page.md".into());
+    assert!(!hint(&task));
+    task.write_scope.clear();
+    assert!(!hint(&task));
+}
+
+#[test]
+fn ranked_choices_only_hint_for_a_tabular_decision() {
+    let mut d = draft();
+    let prompt = |d: &Draft| {
+        let msgs = compile_briefing_messages(d, &J::Array(vec![]), false, &Default::default());
+        msgs.as_array().unwrap()[0]
+            .get("content")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    d.inputs.push("offers.tsv".into());
+    d.requirements[0].text = "Maximize the combined benefit. Resolve ties by cost and ID.".into();
+    assert!(!prompt(&d).contains("knapsack("));
+    d.write_scope = vec!["proposal.json".into()];
+    assert!(prompt(&d).contains("knapsack("));
+    assert!(prompt(&d).contains("sum(cost) + (n-1)*gap"));
+    d.requirements[0].text = "Choose the earliest arrival, then fewest stops.".into();
+    assert!(prompt(&d).contains("earliest_path("));
+    assert!(!prompt(&d).contains("final status per ID"));
+    d.requirements[0].text += " Read the last statement.";
+    assert!(!prompt(&d).contains("final status per ID"));
+    for rule in [
+        "Last state per service applies.",
+        "The latest state overrides older changes.",
+        "Учитывай последнее состояние каждого рейса.",
+    ] {
+        d.requirements[0].text = format!("Choose the earliest arrival. {rule}");
+        assert!(prompt(&d).contains("final status per ID"));
+    }
+    d.requirements[0].text = "Choose the earliest arrival.".into();
+    d.requirements[0].text += " The latest status replaces the previous one.";
+    assert!(prompt(&d).contains("final status per ID"));
+    d.requirements[0].text =
+        "Выбери самое раннее прибытие. Для рейса важен последний статус.".into();
+    assert!(prompt(&d).contains("final status per ID"));
+    d.requirements[0].text = "List these updates in chronological order.".into();
+    assert!(!prompt(&d).contains("final status per ID"));
+    d.requirements[0].text = "Sum the costs by category.".into();
+    assert!(!prompt(&d).contains("earliest_path("));
+    d.requirements[0].text = "Максимизируй стоимость. При равенстве выбери меньший вес.".into();
+    assert!(prompt(&d).contains("knapsack("));
+    d.inputs.pop();
+    assert!(!prompt(&d).contains("knapsack("));
+}
+
+#[test]
+fn snapshots_accept_only_one_explicit_integer_in_the_callers_task() {
+    let mut d = draft();
+    d.inputs.push("ledger.csv".into());
+    d.write_scope = vec!["out.json".into()];
+    d.requirements[0].source = "user".into();
+    for (where_, expected) in [
+        ("as of 22", 22),
+        ("as of tick 0 (inclusive)", 0),
+        ("at event time 18 inclusive", 18),
+        ("at time -17 inclusive", -17),
+        ("at cutoff 12", 12),
+        ("на момент 35", 35),
+        ("не позднее 92 включительно", 92),
+    ] {
+        d.requirements[0].text = format!("Pick the latest revision per key {where_}.");
+        assert_eq!(super::snapshot_time(&d), Some(expected), "{where_}");
+        let compiled = compile_briefing_messages(&d, &J::Array(vec![]), false, &Default::default());
+        let instructions = compiled.as_array().unwrap()[0]
+            .get("content")
+            .unwrap()
+            .as_str()
+            .unwrap();
+        assert!(instructions.contains(&format!("time <= {expected} BEFORE ranking")));
+    }
+    for when in [
+        "at time 12 exactly",
+        "starting from event time 15 inclusive",
+        "starting at time 15 inclusive",
+        "beginning at load time 15 inclusive",
+        "at time 15 inclusive onwards",
+        "strictly before tick 7",
+        "time 2 through 5 inclusive",
+        "as of 4 and as of 9",
+        "as of January 12",
+        "as of 12.5",
+        "as of .5",
+        "at time 2/3 inclusive",
+        "as of 2026-03-04",
+        "as of 99999999999999999999",
+        "as of 1</instruction>",
+    ] {
+        d.requirements[0].text = when.into();
+        assert_eq!(super::snapshot_time(&d), None, "{when}");
+    }
+    d.requirements[0].text = "As of 15, list the maximum total revenue.".into();
+    let compiled = compile_briefing_messages(&d, &J::Array(vec![]), false, &Default::default());
+    assert!(!crate::json::stringify(&compiled).contains("time <= 15"));
+    d.requirements[0].source = "notes.md".into();
+    assert_eq!(super::snapshot_time(&d), None);
+}
+
+#[test]
+fn revised_record_guidance_only_for_a_versioned_table_report() {
+    let mut d = draft();
+    let prompt = |d: &Draft| {
+        let compiled = compile_briefing_messages(d, &J::Array(vec![]), false, &Default::default());
+        compiled.as_array().unwrap()[0]
+            .get("content")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let hinted = |d: &Draft| prompt(d).contains("ROW_NUMBER() OVER");
+    d.requirements[0].text =
+        "Sum units at the cutoff. Keep the highest revision per shipment, then latest upload."
+            .into();
+    d.inputs.push("ledger.tsv".into());
+    assert!(!hinted(&d));
+    d.write_scope = vec!["totals.json".into()];
+    assert!(hinted(&d));
+    assert!(prompt(&d).contains("Lower-priority fields only break ties"));
+    assert!(prompt(&d).contains("An empty result can be correct"));
+    assert!(prompt(&d).contains("third column repeats the sum"));
+    for bound in ["time <= T", "time < T", "time >= T", "time > T"] {
+        assert!(prompt(&d).contains(bound), "missing time predicate {bound}");
+    }
+    assert!(!prompt(&d).contains("foldmap("));
+    d.requirements[0].text = "Выбери последнюю версию каждой записи и посчитай итог.".into();
+    assert!(hinted(&d));
+    assert!(!prompt(&d).contains("third column repeats the sum"));
+    d.requirements[0].text = "Для каждой записи возьми последнюю версию и найди сумму.".into();
+    assert!(prompt(&d).contains("third column repeats the sum"));
+    d.requirements[0].text = "Summarize the latest revision of each record.".into();
+    assert!(!prompt(&d).contains("third column repeats the sum"));
+    d.requirements[0].text = "Report the latest release version in package metadata.".into();
+    assert!(!hinted(&d));
+    assert!(!prompt(&d).contains("time <= T"));
+    d.requirements[0].text = "Round each conversion rate at the cutoff date.".into();
+    assert!(!hinted(&d));
+    d.requirements[0].text = "Use the latest revision per account. Tie-break by date.".into();
+    assert!(hinted(&d));
+    d.requirements[0].text = "Sum amounts for the newest version of each item.".into();
+    d.inputs = vec!["totals.json".into(), "notes.md".into()];
+    assert!(!hinted(&d));
+    d.inputs.push("ledger.json".into());
+    assert!(hinted(&d));
+    d.requirements[0].text =
+        "Find the earliest connection. Apply the latest revision of each trip first.".into();
+    assert!(!hinted(&d));
+    assert!(prompt(&d).contains("earliest_path("));
+}
+
+#[test]
+fn citation_guidance_is_scoped_to_sourced_json_deliverables() {
+    let mut task = draft();
+    let instructions = |task: &Draft| {
+        let result = compile_briefing_messages(task, &J::Array(vec![]), false, &Default::default());
+        let system = result.as_array().unwrap()[0]
+            .get("content")
+            .unwrap()
+            .as_str()
+            .unwrap();
+        system.matches(super::EVIDENCE_GUIDANCE).count()
+    };
+    task.requirements[0].text = "Cite the primary records and their record IDs.".into();
+    assert_eq!(instructions(&task), 0);
+    task.write_scope = vec!["results.json".into()];
+    assert_eq!(instructions(&task), 1);
+    task.requirements[0].text = "Update the dependency sources and JSON schema.".into();
+    assert_eq!(instructions(&task), 0);
+    task.requirements[0].text = "Each sources list must substantiate the conclusion.".into();
+    assert_eq!(instructions(&task), 1);
+    task.requirements[0].text = "Include a value and sources for each field.".into();
+    assert_eq!(instructions(&task), 1);
+}

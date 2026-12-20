@@ -13,7 +13,9 @@ import zipfile
 def private_prefixes(source, job, target, env):
     roots = ((Path.home(), "home"), (env.get("CARGO_HOME") or Path.home() / ".cargo", "cargo"),
              (env.get("RUSTUP_HOME") or Path.home() / ".rustup", "rustup"),
-             (job, "job"), (source, "source"), (target, "target"))
+             (job, "job"), (source, "source"), (target, "target"),
+             (env.get("CARGO_TARGET_DIR") or target, "target"),
+             (env.get("CARGO_BUILD_BUILD_DIR") or target, "target"))
     paths = {}
     for value, name in roots:
         path = (source / Path(value).expanduser()).absolute()
@@ -51,7 +53,7 @@ def release_environment(cargo, source, job, env, prefixes):
 
 
 def harness_scripts(source):
-    names = ("omp-sky-cache.mjs", "sky-responses-ws.mjs", "sky-cache-instructions.mjs", "prepare-review-input.py")
+    names = ("omp-sky-cache.mjs", "sky-responses-ws.mjs", "sky-cache-instructions.mjs", "prepare-review-input.py", "sky_delivery.py", "sky_costs.py")
     return [source / "scripts" / name for name in names] + [
         source / "crates/sky/choirboy/CHOIRBOY-LICENSE.txt",
     ]

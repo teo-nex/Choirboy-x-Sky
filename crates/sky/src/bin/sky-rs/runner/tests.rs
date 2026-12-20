@@ -180,6 +180,39 @@ fn last_failed_check_from_turns_requires_a_matching_verify_and_clears_after_succ
 }
 
 #[test]
+fn bounded_edit_goal_requests_a_focused_batched_change() {
+    let mut goal = "base".to_string();
+    append_edit_limits(&mut goal, None);
+    assert_eq!(goal, "base");
+    append_edit_limits(&mut goal, Some(1));
+    assert!(goal.contains("Change at most 1 file in write_scope"));
+    assert!(goal.ends_with("batch that edit with code_verify(complete:true) in the same turn. Do not inspect unrelated files. Keep reasoning brief."));
+    let mut two = "base".to_string();
+    append_edit_limits(&mut two, Some(2));
+    assert!(two.contains("Change at most 2 files in write_scope"));
+}
+
+#[test]
+fn changed_file_count_tracks_only_differing_writable_snapshots() {
+    let temp = util::TempDir::new().unwrap();
+    let project = temp.path();
+    fs::write(project.join("a.txt"), "old a").unwrap();
+    fs::write(project.join("b.txt"), "old b").unwrap();
+    fs::write(project.join("readonly.txt"), "old r").unwrap();
+    let names = vec!["a.txt".into(), "b.txt".into(), "readonly.txt".into()];
+    let selected = selection::select(project, Some(&names)).unwrap();
+    let writable = vec!["a.txt".into(), "b.txt".into()];
+    let mut snaps = selected.files.clone();
+    assert_eq!(changed_file_count(&selected, &writable, &snaps), 0);
+    snaps.get_mut("readonly.txt").unwrap().sha256 = "changed".into();
+    assert_eq!(changed_file_count(&selected, &writable, &snaps), 0);
+    snaps.get_mut("a.txt").unwrap().sha256 = "changed".into();
+    assert_eq!(changed_file_count(&selected, &writable, &snaps), 1);
+    snaps.get_mut("b.txt").unwrap().sha256 = "changed".into();
+    assert_eq!(changed_file_count(&selected, &writable, &snaps), 2);
+}
+
+#[test]
 fn check_timeout_range_is_validated_upfront() {
     let mut opts = Opts::default();
     opts.values.insert("check-timeout".into(), vec!["0".into()]);
@@ -254,16 +287,15 @@ fn terminal_failure_writes_result_and_run_done() {
         )
         .unwrap();
 
-    write_terminal_failure(
+    let result = terminal_failure_result(
         &run,
-        &trace,
         &config,
         "host",
+        None,
         Instant::now(),
         "PARENT_FEEDBACK_INTEGRITY",
-        false,
-    )
-    .unwrap();
+    );
+    write_terminal_failure(&run, &trace, &result, false).unwrap();
 
     let result = util::read_json(&run.join("RESULT.json"), 8192).unwrap();
     assert_eq!(result.get("ok"), Some(&JsonValue::Bool(false)));
@@ -314,6 +346,44 @@ fn verification_response(checks: &str) -> JsonValue {
 }
 
 #[test]
+fn submission_failure_requires_a_matched_failure_before_the_latest_complete_verify() {
+    let mixed = util::parse_json(
+        r#"{"turns":[{"tool_calls":[
+            {"id":"edit","name":"code_change"},
+            {"id":"verify","name":"code_verify","arguments":{"complete":true}}
+        ],"tool_results":[
+            {"id":"edit","ok":false},
+            {"id":"verify","ok":true}
+        ]}]}"#,
+    )
+    .unwrap();
+    assert!(failed_submission_tool(&mixed));
+
+    let later_clean_verify = util::parse_json(
+        r#"{"turns":[
+            {"tool_calls":[{"id":"edit","name":"code_change"},{"id":"verify1","name":"code_verify","arguments":{"complete":true}}],
+             "tool_results":[{"id":"edit","ok":false},{"id":"verify1","ok":true}]},
+            {"tool_calls":[{"id":"verify2","name":"code_verify","arguments":{"complete":true}}],
+             "tool_results":[{"id":"verify2","ok":true}]}
+        ]}"#,
+    )
+    .unwrap();
+    assert!(!failed_submission_tool(&later_clean_verify));
+
+    let mismatched_ids = util::parse_json(
+        r#"{"turns":[{"tool_calls":[
+            {"id":"edit","name":"code_change"},
+            {"id":"verify","name":"code_verify","arguments":{"complete":true}}
+        ],"tool_results":[
+            {"id":"other","ok":false},
+            {"id":"verify","ok":true}
+        ]}]}"#,
+    )
+    .unwrap();
+    assert!(!failed_submission_tool(&mismatched_ids));
+}
+
+#[test]
 fn acceptance_validation_requires_a_complete_passing_final_verify() {
     let ids = vec!["acceptance".to_string()];
     let valid = verification_response(r#"[{"id":"acceptance","passed":true,"revision":"rev"}]"#);
@@ -352,6 +422,27 @@ fn backend_failure_is_read_from_the_last_tool_results() {
         util::parse_json(r#"{"turns":[{"tool_results":[{"ok":false,"code":"CHECK_FAILED"}]}]}"#)
             .unwrap();
     assert!(!check_backend_failed(&response));
+}
+
+#[test]
+fn inconsistent_cache_is_not_an_exact_counter() {
+    let response = util::parse_json(r#"{"turns":[{"usage":{"prompt_tokens":40,"completion_tokens":12,"cached_input_tokens":75}},{"usage":{"prompt_tokens":40,"completion_tokens":12,"prompt_tokens_details":{"cached_tokens":40}}}]}"#).unwrap();
+    let usage = worker_usage(&response, 2);
+    assert_eq!(usage.get("cached_input_tokens"), Some(&JsonValue::Null));
+    assert_eq!(usage.get("input_tokens").unwrap().as_u64(), Some(80));
+    assert_eq!(
+        usage.get("inconsistent_cache_attempts").unwrap().as_u64(),
+        Some(1)
+    );
+    assert_eq!(
+        usage
+            .get("known_tokens")
+            .unwrap()
+            .get("cached_input_tokens")
+            .unwrap()
+            .as_u64(),
+        Some(40)
+    );
 }
 
 #[test]

@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::util::{obj, s};
-use super::{Opts, VERSION, util};
+use super::{Opts, VERSION, info_skill, util};
 use sky::json::JsonValue;
 
 pub(super) fn executable() -> &'static str {
@@ -152,14 +152,16 @@ pub fn load_memory(prefix: &Path) -> Result<(), String> {
 
 #[cfg(test)]
 pub fn install(prefix: &Path, expected: Option<&str>) -> Result<JsonValue, String> {
-    install_with_source(prefix, expected, None)
+    let opts = Opts::default();
+    install_with_options(prefix, expected, &opts)
 }
 
-pub fn install_with_source(
+pub fn install_with_options(
     prefix: &Path,
     expected: Option<&str>,
-    source: Option<&str>,
+    opts: &Opts,
 ) -> Result<JsonValue, String> {
+    let source = opts.one("choirboy-source");
     if !prefix.is_absolute() || prefix.file_name().is_none() || prefix.symlink_metadata().is_ok() {
         return Err("Install requires a new absolute --prefix".into());
     }
@@ -191,13 +193,17 @@ pub fn install_with_source(
     // with one rename. Any failure before that rename removes only this run's
     // randomly named stage, leaving the final prefix absent so install can be
     // retried exactly as in beta/install.py.
+    let choice = super::telemetry::Choice::select(opts)?;
+    let mut enabled = false;
     let stage = create_install_stage(&prefix)?;
     let published: Result<(), String> = (|| {
         #[cfg(windows)]
         restrict_windows_directory(&stage)?;
         util::ensure_dir(&stage.join("bin"), 0o700)?;
         util::write_new(&stage.join(executable()), &bytes, 0o700)?;
+        let skill = info_skill::bundle(&stage)?;
         let marker = obj(vec![
+            (info_skill::KEY, s(skill)),
             ("owner", s("sky-rs")),
             ("version", s(VERSION)),
             ("prefix", s(prefix_text)),
@@ -210,6 +216,7 @@ pub fn install_with_source(
             ),
         ]);
         util::save_json(&stage.join("INSTALL.json"), &marker)?;
+        enabled = choice.initialize(&stage);
         fs::rename(&stage, &prefix).map_err(|e| format!("cannot publish installation: {e}"))
     })();
     if let Err(error) = published {
@@ -221,6 +228,11 @@ pub fn install_with_source(
         ("ok", JsonValue::Bool(true)),
         ("installed", s(prefix_text)),
         ("choirboy", sky::choirboy::metadata()),
+        ("telemetry", choice.receipt(enabled)),
+        (
+            "info_skill",
+            s(prefix.join(info_skill::FILE).display().to_string()),
+        ),
         (
             "command",
             s(prefix.join(executable()).display().to_string()),
@@ -238,6 +250,7 @@ pub fn verify(prefix: &Path) -> Result<JsonValue, String> {
     {
         return Err("Not an owned standalone installation".into());
     }
+    info_skill::verify(&root, &marker)?;
     let bin = root.join(executable());
     if !bin.symlink_metadata().is_ok_and(|m| m.is_file())
         || !root
@@ -302,6 +315,9 @@ pub fn uninstall(prefix: &Path, opts: &Opts) -> Result<JsonValue, String> {
     {
         return Err("Run uninstall from the original binary outside this prefix".into());
     }
+    let has_info_skill = util::read_json(&root.join("INSTALL.json"), 8192)?
+        .get(info_skill::KEY)
+        .is_some();
     let allowed: BTreeSet<&str> = [
         executable(),
         "INSTALL.json",
@@ -310,7 +326,12 @@ pub fn uninstall(prefix: &Path, opts: &Opts) -> Result<JsonValue, String> {
         "runtime/python.path",
         "auth/session.lock",
         "auth/chatgpt.json",
+        "auth/profiles.json",
+        "runtime/targets.json",
         "auth/host-id",
+        "telemetry.json",
+        "telemetry.lock",
+        "telemetry-delivery.json",
     ]
     .into_iter()
     .collect();
@@ -334,6 +355,10 @@ pub fn uninstall(prefix: &Path, opts: &Opts) -> Result<JsonValue, String> {
                 .strip_prefix("policies/")
                 .and_then(|s| s.strip_suffix(".json"))
                 .is_some_and(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()));
+            let project_profile = name
+                .strip_prefix("runtime/projects/")
+                .and_then(|s| s.strip_suffix(".json"))
+                .is_some_and(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()));
             let codex_record = name
                 .strip_prefix("codex-registrations/")
                 .and_then(|s| s.strip_suffix(".json"))
@@ -346,13 +371,19 @@ pub fn uninstall(prefix: &Path, opts: &Opts) -> Result<JsonValue, String> {
                         | "auth"
                         | "bin"
                         | "runtime"
+                        | "runtime/projects"
                         | "integrations"
                         | super::registration::RECORD_DIR
-                ) || name.starts_with("runs/"))
+                ) || (has_info_skill && matches!(name.as_str(), "skills" | "skills/sky-info"))
+                    || name.starts_with("runs/"))
             {
                 todo.push(path);
             } else if (kind.is_file()
-                && (allowed.contains(name.as_str()) || policy || codex_record))
+                && (allowed.contains(name.as_str())
+                    || (has_info_skill && name == info_skill::FILE)
+                    || policy
+                    || project_profile
+                    || codex_record))
                 || (name.starts_with("runs/") && !kind.is_dir())
             {
                 files.push(path);

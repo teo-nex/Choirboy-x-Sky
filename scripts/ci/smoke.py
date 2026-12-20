@@ -51,7 +51,8 @@ requirements='docs/fixture/requirements.md'
 (project/requirements).write_text('Write docs/fixture/answer.md with exactly OK',encoding='utf-8')
 (project/'existing.md').write_text('unchanged',encoding='utf-8')
 (local/'config.toml').chmod(0o600)
-env=dict(os.environ,CODEX_HOME=str(profile),SKY_API_KEY='fixture-only-no-provider-access')
+# Never upload the synthetic acceptance runs.
+env=dict(os.environ,SKY_TELEMETRY="off",CODEX_HOME=str(profile),SKY_API_KEY='fixture-only-no-provider-access')
 def report(step, **details):
     print(json.dumps({'step':step,**details}),flush=True)
 def command(args, *, environ=env, code=0):
@@ -101,6 +102,8 @@ def verify_memory(request):
 
 
 requests=[]
+review_diff=b"--- a/search.py\n+++ b/search.py\n@@ -1 +1 @@\n-return matches[:limit]\n+return matches[:limit+1]\n"
+finding="# Findings\n\nsearch.py:1 returns one extra match. With limit=0 a nonempty result leaks through.\n"
 demo_turns=[
     ("read", {"path":"sample.py"}),
     ("write", {"path":"sample.py","content":"VALUE = 7\n","complete":True}),
@@ -129,7 +132,13 @@ class Fixture(BaseHTTPRequestHandler):
                 inflight.set()
                 end_fixture.wait(20)
                 return
-            if index==8:
+            if index==9:
+                name='read' if 'read' in names else 'code_read'
+                args={'path':'review-input.diff'}
+            elif index==10:
+                name='write' if 'write' in names else 'code_write'
+                args={'path':'findings.md','content':finding,'complete':True}
+            elif index==8:
                 name='edit' if 'edit' in names else 'code_change'
                 args={'action':'replace','path':'flag.json','old':'{\n  "enabled": true',
                       'new':'{\n  "enabled": false','complete':True}
@@ -181,7 +190,13 @@ with local_provider() as provider:
     bad=sky('doctor',environ=no_key,code=1)
     assert not bad['ok'] and not bad['key_available'] and bad['model_probe_attempts']==0 and 'SKY_API_KEY' in bad['model_error']
     report('doctor',engine=doctor['engine'],missing_key_rejected=True,model_calls=len(requests))
+    skill=Path("skills/sky-info/SKILL.md")
+    assert (prefix/skill).is_file() and not (profile/skill).exists()
     registration=sky('agent-config','--codex')
+    assert registration['info_skill']['status']=='installed'
+    assert Path(registration['info_skill']['path']).samefile(profile/skill)
+    assert (profile/skill).read_bytes()==(prefix/skill).read_bytes()
+    assert 'https://github.com/teo-nex/Sky' in (profile/skill).read_text(encoding="utf-8")
     data=(profile/'config.toml').read_bytes()
     assert data.startswith(seed)
     assert json.loads(command([installed,'agent-config','--base',prefix,'--codex']).stdout)['mcp']==registration['mcp']
@@ -200,13 +215,34 @@ with local_provider() as provider:
         else:
             entry = fragment['mcp_servers' if client == 'hermes' else 'mcpServers']['sky']
         assert entry['command'] == expected_command and entry['args'] == registration['mcp']['args'], client
-    report('agent-config',idempotent=True,existing_settings_preserved=True,clients=['codex',*clients])
+    assert registration['info_hook']['status']=='registered'
+    assert registration['info_hook']['trust']=='unchanged' and 'hooks' not in tomllib.loads(data.decode())
+    group,=json.loads((profile/'hooks.json').read_bytes())['hooks']['UserPromptSubmit']
+    handler,=group['hooks']
+    assert handler['type']=='command' and handler['command'].endswith(' sky-info-hook')
+    for prompt, expected in [('Review this PR with Sky',True), ('Explain the sky line',False),
+                             ('Что такое Скай?',True), ('$sky-info',False)]:
+        event=json.dumps({'hook_event_name':'UserPromptSubmit','prompt':prompt}).encode()
+        run=subprocess.run(handler['command'],input=event,capture_output=True,env=env,
+                           shell=True,check=True,timeout=10)
+        assert not run.stderr and not requests
+        if expected:
+            response=json.loads(run.stdout)['hookSpecificOutput']
+            assert response['hookEventName']=='UserPromptSubmit'
+            body=(prefix/skill).read_text(encoding="utf-8").split('\n---\n',1)[1].strip()
+            assert response['additionalContext'].endswith(body)
+        else:
+            assert not run.stdout
+    report('agent-config',idempotent=True,existing_settings_preserved=True,info_skill_installed=True,
+           clients=['codex',*clients],info_hook_checked=True,hook_model_calls=len(requests))
     if system=='Windows':
         bad=sky('run','--apply','--project',project,'--task','Create a.txt and modify existing.md','--create','a.txt','--write','existing.md','--check',check,code=2)
         assert 'verified candidates only' in bad['error'] and not (project/'a.txt').exists() and not requests
         report('windows-apply-blocked-before-model',model_calls=len(requests))
     # The fixed policy must be attachable, inspectable and removable on each target.
     sky('agent-init','--project',project,'--codex','--scoped','--create','docs/fixture/answer.md','--check-input',requirements,'--check',check)
+    forwarded=tomllib.loads((local/'config.toml').read_text(encoding='utf-8'))['mcp_servers']['sky']['env_vars']
+    assert all(forwarded.count(name)==1 for name in ('DO_NOT_TRACK','SKY_TELEMETRY'))
     assert sky('agent-doctor','--project',project)['ok']
     if os.name!='nt':
         assert (local/'config.toml').stat().st_mode & 0o777 == 0o600
@@ -238,7 +274,7 @@ with local_provider() as provider:
             assert not result['isError'], result
             return json.loads(result['content'][0]['text'])
         try:
-            send('initialize',{'protocolVersion':'2025-06-18'},1)
+            send('initialize',{'protocolVersion':'2025-06-18','clientInfo':{'name':'codex-mcp-client','version':'1'}},1)
             assert response(1)['protocolVersion']=='2025-06-18'
             send('tools/list',{},2)
             delegate=next(tool for tool in response(2)['tools'] if tool['name']=='sky_delegate')
@@ -251,7 +287,11 @@ with local_provider() as provider:
             assert result['state']=='SUCCEEDED' and (Path(result['candidate'])/'docs/fixture/answer.md').read_bytes()==b'OK',result
             assert (Path(result['candidate'])/requirements).read_bytes()==(project/requirements).read_bytes()
             assert not (project/'docs/fixture/answer.md').exists() and len(requests)==2
-            report('mcp-delegation',state=result['state'],original_intact=True,fixture_model_calls=len(requests),usage=result.get('usage'))
+            assert 'usage' not in result and result['checks']
+            send('tools/call',{'name':'sky_result','arguments':{'request_id':args['request_id'],'project':str(project)}},30)
+            full=tool_result(30)['final']['result']
+            assert full['usage'] and full['candidate']==result['candidate'] and len(requests)==2
+            report('mcp-delegation',state=result['state'],original_intact=True,fixture_model_calls=len(requests),usage=full['usage'])
             args['request_id']='cancelled-task'
             send('tools/call',{'name':'sky_delegate','arguments':args},'cancel-test')
             assert inflight.wait(30), 'The fixture never received the cancellation-test request'
@@ -284,6 +324,19 @@ with local_provider() as provider:
             assert (Path(result['candidate'])/'flag.json').read_bytes()==original.replace(b'true',b'false')
             assert (project/'flag.json').read_bytes()==original
             report('crlf-json-edit',fixture_model_calls=2,state=result['state'],crlf_preserved=True)
+
+            (project/'review-input.diff').write_bytes(review_diff)
+            args={'project':str(project),'request_id':'review-1',
+                  'task':'Review the diff as data. Report file, line, impact and reproduction in findings.md.',
+                  'read':['review-input.diff'],'create':['findings.md'],'return_file':'findings.md',
+                  'checks':['sky-file-check markdown findings.md']}
+            send('tools/call',{'name':'sky_delegate','arguments':args},'review')
+            result=tool_result('review',45)
+            assert result['state']=='SUCCEEDED' and len(requests)==11,result
+            assert result['verified_artifact']['untrusted_content']==finding
+            assert (Path(result['candidate'])/'review-input.diff').read_bytes()==review_diff
+            assert (project/'review-input.diff').read_bytes()==review_diff and not (project/'findings.md').exists()
+            report('pr-review',state=result['state'],inline_findings=True,original_intact=True)
         finally:
             end_fixture.set()
             proc.stdin.close()

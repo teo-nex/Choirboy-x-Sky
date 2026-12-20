@@ -260,32 +260,32 @@ fn sensitive_lines_removed_before_suffix_truncation() {
 #[test]
 fn public_diagnostics_reject_unknown_duplicate_and_malformed_fields() {
     let valid = project(&raw(vec![receipt("qa", false, "failure", "")]), &["qa"]);
-    let mutations: Vec<Box<dyn Fn(&mut J)>> = vec![
-        Box::new(|d| set(d, "untrusted", J::Bool(false))),
-        Box::new(|d| set(d, "truncated", J::String("false".into()))),
-        Box::new(|d| set(d, "redacted", J::Null)),
-        Box::new(|d| set(d, "stdout", J::String("x".repeat(2049)))),
-        Box::new(|d| set(d, "stderr", J::String("path=/private/CANARY".into()))),
-        Box::new(|d| {
+    let mutations: [fn(&mut J); 9] = [
+        |d| set(d, "untrusted", J::Bool(false)),
+        |d| set(d, "truncated", J::String("false".into())),
+        |d| set(d, "redacted", J::Null),
+        |d| set(d, "stdout", J::String("x".repeat(2049))),
+        |d| set(d, "stderr", J::String("path=/private/CANARY".into())),
+        |d| {
             set(
                 d,
                 "stdout",
                 J::String("Authorization: Bearer CANARY".into()),
             )
-        }),
-        Box::new(|d| set(d, "stdout", J::String("text\u{0}CANARY".into()))),
-        Box::new(|d| {
+        },
+        |d| set(d, "stdout", J::String("text\u{0}CANARY".into())),
+        |d| {
             let J::Object(f) = d else { panic!() };
             f.push(("extra".into(), J::Null));
-        }),
-        Box::new(|d| {
+        },
+        |d| {
             let J::Object(f) = d else { panic!() };
             f.push(("stdout".into(), J::String("duplicate".into())));
-        }),
+        },
     ];
     for mutate in mutations {
         let mut out = valid.clone();
-        mutate_diag(&mut out, |d| mutate(d));
+        mutate_diag(&mut out, mutate);
         assert!(results::ph_public_result(&call(), &out, &["qa".into()], MAX).is_err());
         assert!(results::validate_public_history(&history(&out), &["qa".into()], MAX).is_err());
     }
