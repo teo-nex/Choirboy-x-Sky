@@ -1,5 +1,7 @@
 # Skybench · Sky v5 Beta over SSH
 
+**Historical SSH study, build 5.0.2.** For the later paired Codex comparison, see [5.0.8 RC4 results](RESULTS.md).
+
 14 December 2026 · Build 5.0.2 · [Русский](RESEARCH.ru.md) · [Aggregate data](../research/skybench-v5.json) · [Previous studies](RESEARCH-ARCHIVE.md)
 
 **What changed after v5 build 5.0.1 was withdrawn?** In the repeat, the parent made 147 model calls, down from 190. Estimated cost per accepted solution fell from $0.054201 to $0.033719. The repeat passed 44 of 49 runs. Sky 4.9.2 passed 47, and both Codex profiles passed all 49.

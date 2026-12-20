@@ -24,7 +24,7 @@ cargo build --release --locked --manifest-path crates/sky/Cargo.toml --features 
 | `crates/sky/src/bin/sky-rs/remote/` | Контроллер SSH, исполнитель и обработка удалённых вызовов MCP |
 | `scripts/ci/` | Сборка архива и проверка установленного бинарника на каждой платформе |
 | `beta/` | Предыдущая поставка с Python для работы с её зафиксированными версиями |
-| `research/`, `docs/research/` | [Расчёт стоимости v5](RESEARCH.ru.md), сводные данные и исторические отчёты |
+| `research/`, `docs/research/` | [Расчёт стоимости v5](RESULTS.ru.md), сводные данные и исторические отчёты |
 
 ## Проверить изменение и открыть PR
 
