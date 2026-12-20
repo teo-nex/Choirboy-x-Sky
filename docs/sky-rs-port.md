@@ -58,25 +58,25 @@ On `SUCCEEDED`, inspect the returned `verified_artifact` or open the candidate o
 
 ## Build and install
 
-Download the archive for your OS and the separate `SHA256SUMS` from the public release. The table gives the checksum command for each archive. Match its SHA-256 to the line with the exact archive name before extracting it. Run the install commands below from the extracted directory. Allow at least 5 GiB of free space on the installation volume for runs. [v5 Beta downloads](https://github.com/teo-nex/Sky/releases/tag/v0.1.0-beta.5.0.7) · [Latest release](https://github.com/teo-nex/Sky/releases/latest)
+Download the archive for your OS and the separate `SHA256SUMS` from the public release. The table gives the checksum command for each archive. Match its SHA-256 to the line with the exact archive name before extracting it. Run the install commands below from the extracted directory. Allow at least 5 GiB of free space on the installation volume for runs. [v5 Beta downloads](https://github.com/teo-nex/Sky/releases/tag/v0.1.0-beta.5.0.8) · [Latest release](https://github.com/teo-nex/Sky/releases/latest)
 
 | Platform | Check the downloaded archive |
 | --- | --- |
-| macOS Apple Silicon | `shasum -a 256 sky-native-0.1.0-beta.5.0.7-macos-arm64.tar.gz` |
-| Windows x64, PowerShell | `Get-FileHash -Algorithm SHA256 .\sky-native-0.1.0-beta.5.0.7-windows-x86_64.tar.gz` |
-| Linux x64 | `sha256sum sky-native-0.1.0-beta.5.0.7-linux-x86_64.tar.gz` |
+| macOS Apple Silicon | `shasum -a 256 sky-native-0.1.0-beta.5.0.8-macos-arm64.tar.gz` |
+| Windows x64, PowerShell | `Get-FileHash -Algorithm SHA256 .\sky-native-0.1.0-beta.5.0.8-windows-x86_64.tar.gz` |
+| Linux x64 | `sha256sum sky-native-0.1.0-beta.5.0.8-linux-x86_64.tar.gz` |
 
 On macOS or Linux, install and check the receipt in the same shell.
 
 ```sh
-SKY="$HOME/.sky-native-5.0.7/bin/sky-rs"
-./sky-rs install --prefix "$HOME/.sky-native-5.0.7" && "$SKY" verify
+SKY="$HOME/.sky-native-5.0.8/bin/sky-rs"
+./sky-rs install --prefix "$HOME/.sky-native-5.0.8" && "$SKY" verify
 ```
 
 In Windows PowerShell, keep this session open for setup.
 
 ```powershell
-$prefix = Join-Path $env:USERPROFILE '.sky-native-5.0.7'
+$prefix = Join-Path $env:USERPROFILE '.sky-native-5.0.8'
 $sky = Join-Path $prefix 'bin\sky-rs.exe'
 .\sky-rs.exe install --prefix $prefix
 if ($LASTEXITCODE -eq 0) { & $sky verify }
@@ -217,10 +217,10 @@ Register the installed binary once per client. Open a new session after merging 
 
 | Parent | Registration |
 | --- | --- |
-| Codex | `agent-config --codex` updates the profile and, in the 5.0.8 source build, installs `sky-info` and its prompt hook |
+| Codex | `agent-config --codex` updates the profile and installs `sky-info` and its prompt hook |
 | Pi, Oh My Pi, DSH, Hermes, OpenCode, Command Code | `agent-config --client pi --compact-replies` prints a fragment. Substitute `pi`, `omp`, `dsh`, `hermes`, `opencode` or `command-code` |
 
-In the 5.0.8 source build, `install` bundles [a short reference skill](../crates/sky/skills/sky-info/SKILL.md) at `skills/sky-info/SKILL.md` inside the prefix. Only `agent-config --codex` registers it under the current `CODEX_HOME` or `~/.codex`. Plain `agent-config` only prints settings. Other skill-aware clients can import the bundled file manually.
+In Sky 5.0.8, `install` bundles [a short reference skill](../crates/sky/skills/sky-info/SKILL.md) at `skills/sky-info/SKILL.md` inside the prefix. Only `agent-config --codex` registers it under the current `CODEX_HOME` or `~/.codex`. Plain `agent-config` only prints settings. Other skill-aware clients can import the bundled file manually.
 
 - `info_skill.status = installed` records the file on disk. Check `$sky-info` and `sky_delegate` in a new client session.
 - `preserved` means an existing skill directory was left alone. Compare it with the bundled file.
@@ -391,7 +391,7 @@ If the parent knows the package and a distinctive string but not the exact file,
 }
 ```
 
-In the 5.0.8 source build, `files` selects non-hidden UTF-8 source files in one directory (`*.py` for the project root). Supported suffixes include `py`, `rs`, `go`, `js`, `jsx`, `ts`, `tsx`, `java`, `kt`, `swift`, `c`, `h`, `cc`, `cpp`, `hpp`, `rb`, `php` and `cs`. Sky scans up to 2,048 directory entries without descending into subdirectories. Files in `check_inputs` remain pinned for verification and are excluded from target selection, even if they contain the literal. If no eligible files remain, Sky stops before inference.
+In Sky 5.0.8, `files` selects non-hidden UTF-8 source files in one directory (`*.py` for the project root). Supported suffixes include `py`, `rs`, `go`, `js`, `jsx`, `ts`, `tsx`, `java`, `kt`, `swift`, `c`, `h`, `cc`, `cpp`, `hpp`, `rb`, `php` and `cs`. Sky scans up to 2,048 directory entries without descending into subdirectories. Files in `check_inputs` remain pinned for verification and are excluded from target selection, even if they contain the literal. If no eligible files remain, Sky stops before inference.
 
 - Supply `edit_contains` to grant writes to the only file containing a case-sensitive, single-line literal. It must fit in 256 UTF-8 bytes and have at least three bytes after trimming whitespace. Comments and strings count. Zero or multiple matching files stop the request before inference.
 - Omit `edit_contains` to let the worker choose among up to 64 eligible files. Sky permits at most one changed file. The native model receives instructions to make a minimal edit and batch verification. The Antigravity CLI receives the limit in both the prompt and `SKY-BRIEF.md`, and Sky runs the checks itself. Sky rejects a candidate that exceeds the limit.
