@@ -13,6 +13,43 @@ fn solve(expr: &str, data: &str) -> R<J> {
 }
 
 #[test]
+fn route_review_handles_ordered_csv_and_tsv_without_guessing_columns() {
+    let trip = solve(ROUTE, "k,a,b,d,t\nskip,x,y,0,9\nslow,x,y,0,12\n").unwrap();
+    let conflict = |log| route_update_conflict(ROUTE, &trip, [log].into_iter());
+    for log in [
+        "1: code,state\r\n2: skip,off\r\n3: skip,ON\r\n",
+        "1: id\tstatus\n2: slow\tenabled\n3: slow\tdisabled",
+        "1: \"event_id\",\"status\"\n2: \"skip\",\"restored\"",
+        "1: slow on\n2: slow off",
+        "1: slow\tactive\n2: slow\tinactive",
+    ] {
+        assert!(conflict(log), "{log}");
+    }
+    for log in [
+        "1: id,state\n2: skip,on\n3: skip,off",
+        "1: code,status\n2: slow,off\n3: slow,on",
+        "1: code,state\n2: SKIP,on",
+        "1: id,state\n2: skip,on\n3: slow,unknown",
+        "1: id,state\n2: skip,on\n4: slow,off",
+        "1: id,state\n2: skip,on,extra",
+        "1: id,state\n2: skip,on\n3: slow off",
+        "1: id,state\n2: skip,on\n3: ,off",
+        "1: code,region\n2: skip,on",
+        "1: category,status\n2: skip,active",
+        "1: state,id\n2: skip,on",
+        "1: skip,on",
+        "1: id,state\n2: skip,\"on",
+        "1: id,state\n2: skip,on\n3: read this,off",
+    ] {
+        assert!(!conflict(log), "{log}");
+    }
+    let long = (2..=193).fold("1: id,state\n".to_owned(), |log, n| {
+        log + &format!("{n}: skip,on\n")
+    });
+    assert!(!conflict(&long));
+}
+
+#[test]
 fn route_review_uses_final_states_and_ignores_ambiguous_logs() {
     let data = "k,a,b,d,t\nskip,x,y,0,9\nslow,x,y,0,12\n";
     let trip = solve(ROUTE, data).unwrap();

@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 190" role="img" aria-labelledby="title description">
+  <title id="title">Sky 5.0.8 RC4 · 48 paired runs</title>
+  <desc id="description">Codex solo $1.83584. Codex with Sky $0.46918 including the Luna worker. Both passed 48 out of 48. Estimated API cost fell 74.44% on this prepared suite.</desc>
+  <defs>
+    <linearGradient id="panel" x1="0" x2="1" y1="0" y2="0.5">
+      <stop stop-color="#0d1119"/><stop offset="1" stop-color="#161922"/>
+    </linearGradient>
+    <linearGradient id="gold">
+      <stop stop-color="#c4935a"/><stop offset="1" stop-color="#ffe2aa"/>
+    </linearGradient>
+  </defs>
+  <rect width="900" height="190" rx="20" fill="url(#panel)"/>
+  <g font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" fill="#f3f5fa" font-size="21">
+    <g font-size="14" font-weight="600" letter-spacing="2" fill="#abb4c6">
+      <text x="32" y="39">5.0.8 RC4</text>
+      <text x="229" y="39">API · USD</text>
+      <text x="768" y="39">✓</text>
+    </g>
+    <g fill="#282d38">
+      <rect x="229" y="73" width="330" height="15" rx="7.5"/>
+      <rect x="229" y="133" width="330" height="15" rx="7.5"/>
+    </g>
+    <rect x="229" y="73" width="330" height="15" rx="7.5" fill="#a5b2ca"/>
+    <rect x="229" y="133" width="84.337" height="15" rx="7.5" fill="url(#gold)"/>
+    <text x="32" y="88" font-weight="500">Codex solo</text>
+    <text x="32" y="148" font-weight="700" fill="#ffdda3">Codex + Sky</text>
+    <g font-family="ui-monospace, Menlo, Consolas, monospace" font-size="22">
+      <text x="591" y="88">$1.83584</text>
+      <text x="591" y="148" font-weight="700" fill="#ffdda3">$0.46918</text>
+      <text x="766" y="88" fill="#b9eed1">48/48</text>
+      <text x="766" y="148" fill="#b9eed1">48/48</text>
+    </g>
+  </g>
+</svg>

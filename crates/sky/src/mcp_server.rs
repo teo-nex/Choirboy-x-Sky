@@ -915,7 +915,7 @@ fn serve_with(
                     {
                         "Read sky_policy.".to_owned()
                     } else {
-                        client_guide.terminal("Delegate only through Sky. For one task call sky_run once. For related fixes use sky_run_plan once. Await the terminal result. No hidden retries. Parent bypass prevention is not established.")
+                        client_guide.terminal("Delegate only through Sky. Use sky_run once or sky_run_plan for related fixes. Check the terminal receipt and relevant diff. Expand review for risk, gaps or requirements. No hidden retries. The host controls its own tools.")
                     }
                 };
                 result_response(

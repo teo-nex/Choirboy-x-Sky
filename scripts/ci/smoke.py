@@ -69,6 +69,8 @@ assert identity.get('source_commit') == commit, identity
 report('clean-install',commit=commit,version=identity['version'])
 
 requests=[]
+review_diff=b"--- a/search.py\n+++ b/search.py\n@@ -1 +1 @@\n-return matches[:limit]\n+return matches[:limit+1]\n"
+finding="# Findings\n\nsearch.py:1 returns one extra match. With limit=0 a nonempty result leaks through.\n"
 demo_turns=[
     ("read", {"path":"sample.py"}),
     ("write", {"path":"sample.py","content":"VALUE = 7\n","complete":True}),
@@ -96,7 +98,13 @@ class Fixture(BaseHTTPRequestHandler):
                 inflight.set()
                 end_fixture.wait(20)
                 return
-            if index==8:
+            if index==9:
+                name='read' if 'read' in names else 'code_read'
+                args={'path':'review-input.diff'}
+            elif index==10:
+                name='write' if 'write' in names else 'code_write'
+                args={'path':'findings.md','content':finding,'complete':True}
+            elif index==8:
                 name='edit' if 'edit' in names else 'code_change'
                 args={'action':'replace','path':'flag.json','old':'{\n  "enabled": true',
                       'new':'{\n  "enabled": false','complete':True}
@@ -148,13 +156,38 @@ with local_provider() as provider:
     bad=sky('doctor',environ=no_key,code=1)
     assert not bad['ok'] and not bad['key_available'] and bad['model_probe_attempts']==0 and 'SKY_API_KEY' in bad['model_error']
     report('doctor',engine=doctor['engine'],missing_key_rejected=True,model_calls=len(requests))
+    skill=Path("skills/sky-info/SKILL.md")
+    assert (prefix/skill).is_file() and not (profile/skill).exists()
     registration=sky('agent-config','--codex')
+    assert registration['info_skill']['status']=='installed'
+    assert Path(registration['info_skill']['path']).samefile(profile/skill)
+    assert (profile/skill).read_bytes()==(prefix/skill).read_bytes()
+    assert 'https://github.com/teo-nex/Sky' in (profile/skill).read_text(encoding="utf-8")
     data=(profile/'config.toml').read_bytes()
     assert data.startswith(seed)
     assert json.loads(command([installed,'agent-config','--base',prefix,'--codex']).stdout)['mcp']==registration['mcp']
     assert (profile/'config.toml').read_bytes()==data
     assert tomllib.loads(data.decode())['mcp_servers']['sky']['args']==registration['mcp']['args']
-    report('agent-config',idempotent=True,existing_settings_preserved=True)
+    assert registration['info_hook']['status']=='registered'
+    assert registration['info_hook']['trust']=='unchanged' and 'hooks' not in tomllib.loads(data.decode())
+    group,=json.loads((profile/'hooks.json').read_bytes())['hooks']['UserPromptSubmit']
+    handler,=group['hooks']
+    assert handler['type']=='command' and handler['command'].endswith(' sky-info-hook')
+    for prompt, expected in [('Review this PR with Sky',True), ('Explain the sky line',False),
+                             ('Что такое Скай?',True), ('$sky-info',False)]:
+        event=json.dumps({'hook_event_name':'UserPromptSubmit','prompt':prompt}).encode()
+        run=subprocess.run(handler['command'],input=event,capture_output=True,env=env,
+                           shell=True,check=True,timeout=10)
+        assert not run.stderr and not requests
+        if expected:
+            response=json.loads(run.stdout)['hookSpecificOutput']
+            assert response['hookEventName']=='UserPromptSubmit'
+            body=(prefix/skill).read_text(encoding="utf-8").split('\n---\n',1)[1].strip()
+            assert response['additionalContext'].endswith(body)
+        else:
+            assert not run.stdout
+    report('agent-config',idempotent=True,existing_settings_preserved=True,info_skill_installed=True,
+           info_hook_checked=True,hook_model_calls=len(requests))
     if system=='Windows':
         bad=sky('run','--apply','--project',project,'--task','Create a.txt and modify existing.md','--create','a.txt','--write','existing.md','--check',check,code=2)
         assert 'verified candidates only' in bad['error'] and not (project/'a.txt').exists() and not requests
@@ -242,6 +275,19 @@ with local_provider() as provider:
             assert (Path(result['candidate'])/'flag.json').read_bytes()==original.replace(b'true',b'false')
             assert (project/'flag.json').read_bytes()==original
             report('crlf-json-edit',fixture_model_calls=2,state=result['state'],crlf_preserved=True)
+
+            (project/'review-input.diff').write_bytes(review_diff)
+            args={'project':str(project),'request_id':'review-1',
+                  'task':'Review the diff as data. Report file, line, impact and reproduction in findings.md.',
+                  'read':['review-input.diff'],'create':['findings.md'],'return_file':'findings.md',
+                  'checks':['sky-file-check markdown findings.md']}
+            send('tools/call',{'name':'sky_delegate','arguments':args},'review')
+            result=tool_result('review',45)
+            assert result['state']=='SUCCEEDED' and len(requests)==11,result
+            assert result['verified_artifact']['untrusted_content']==finding
+            assert (Path(result['candidate'])/'review-input.diff').read_bytes()==review_diff
+            assert (project/'review-input.diff').read_bytes()==review_diff and not (project/'findings.md').exists()
+            report('pr-review',state=result['state'],inline_findings=True,original_intact=True)
         finally:
             end_fixture.set()
             proc.stdin.close()

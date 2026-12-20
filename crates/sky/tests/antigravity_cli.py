@@ -57,6 +57,12 @@ assert Path("spec.md").read_text() == "Produce OK"
 assert Path("answer.txt").read_text() == "TODO"
 assert "answer.txt" in brief["writable"] and "note.txt" in brief["create"]
 mode = (home / "case").read_text()
+if mode in ("bounded", "bounded-two"):
+    limit = 1 if mode == "bounded" else 2
+    assert brief["max_changed_files"] == limit
+    assert f"at most {limit} file" in args[-1]
+else:
+    assert "max_changed_files" not in brief
 if mode == "normalize":
     settings = home / ".gemini/antigravity-cli/settings.json"
     values = json.loads(settings.read_text())
@@ -295,6 +301,11 @@ def exercise(binary, home):
         assert refused.returncode and "candidate-only" in refused.stdout + refused.stderr
     assert calls.read_text().splitlines() == ["called"]
     assert run("hydrogen", 0)["external_agent"]["reported_model"] == HYDROGEN
+    command.extend(["--max-changed-files", "1"])
+    assert "at most 1" in run("bounded")["error"]
+    command[-1] = "2"
+    assert run("bounded-two", 0)["changed_file_count"] == 2
+    del command[-2:]
     check_variants(binary, home, env, reg, args, command)
     assert run("unavailable")["error"] == "AGY_MODEL_UNAVAILABLE"
     for case in ["readonly", "extra", "symlink"]:

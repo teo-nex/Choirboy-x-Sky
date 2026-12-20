@@ -54,7 +54,7 @@ fn create_registration(base: &Path, opts: &Opts, attached: bool) -> Result<JsonV
             sky::command::host_check_supported(&argv)?;
         }
     }
-    let writes = opts.all("write");
+    let mut writes = opts.all("write");
     let creates = opts.all("create");
     let pinned = opts.all("check-input");
     let reads = opts.all("read");
@@ -76,6 +76,15 @@ fn create_registration(base: &Path, opts: &Opts, attached: bool) -> Result<JsonV
         opts.flag("exclude-media"),
         &build,
     )?;
+    // Resolve against the registration snapshot, not a second read of the
+    // directory. Discovery excludes pinned checks from both source set modes.
+    if let Some(literal) = opts.one("session-edit-contains") {
+        writes.push(selected.unique_match(&reads, literal)?);
+    } else if opts.one("max-changed-files").is_some() {
+        for name in &reads {
+            selected.source_text(name)?;
+        }
+    }
     let scope = selection::validate_scope(&project, &selected, &writes, &creates, scoped)?;
     let mut check_inputs = Vec::new();
     for name in pinned.into_iter().collect::<BTreeSet<_>>() {
@@ -130,6 +139,18 @@ fn create_registration(base: &Path, opts: &Opts, attached: bool) -> Result<JsonV
     }
     if scoped {
         util::set_field(&mut policy, "scoped_inputs", strings(&names));
+    }
+    // Set internally by a source_set without a literal target.
+    if let Some(raw) = opts.one("max-changed-files") {
+        if !scoped {
+            return Err("--max-changed-files requires --scoped".into());
+        }
+        let limit = raw
+            .parse::<u64>()
+            .ok()
+            .filter(|n| (1..=64).contains(n))
+            .ok_or("Invalid --max-changed-files")?;
+        util::set_field(&mut policy, "max_changed_files", n(limit));
     }
     if opts.flag("exclude-media") {
         util::set_field(&mut policy, "exclude_media", JsonValue::Bool(true));

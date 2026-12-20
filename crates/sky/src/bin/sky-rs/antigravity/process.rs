@@ -211,11 +211,19 @@ pub(crate) fn invoke(
     exe: &Path,
     cwd: &Path,
     model: &str,
+    max_changed_files: Option<usize>,
     report: &mut Report,
     deadline: Instant,
     cancelled: impl Fn() -> bool,
 ) -> Result<(), String> {
     probe_settings(exe, deadline, &cancelled)?;
+    let mut prompt = PROMPT.to_owned();
+    if let Some(limit) = max_changed_files {
+        let unit = if limit == 1 { "file" } else { "files" };
+        prompt.push_str(&format!(
+            " Change at most {limit} {unit} in total, including new files."
+        ));
+    }
     let mut task = command(exe, cwd);
     task.args([
         "--model",
@@ -228,7 +236,7 @@ pub(crate) fn invoke(
         "--output-format",
         "stream-json",
         "--print",
-        PROMPT,
+        &prompt,
     ]);
     let Output {
         status,

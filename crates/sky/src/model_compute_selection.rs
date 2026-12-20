@@ -95,31 +95,79 @@ fn parse(expr: &str) -> R<Query> {
     }
 }
 
+fn active_state(value: &str) -> Option<bool> {
+    match value.to_lowercase().as_str() {
+        "active" | "restored" | "reinstated" | "on" | "enabled" | "активен" | "восстановлен" => {
+            Some(true)
+        }
+        "cancelled" | "canceled" | "inactive" | "off" | "disabled" | "отменен" | "отменён" => {
+            Some(false)
+        }
+        _ => None,
+    }
+}
+
 // A complete read of an ordered two-field status log can justify asking the
 // worker to recheck its inputs. It cannot change a query or the solver result.
-fn final_states(text: &str) -> Option<BTreeMap<&str, bool>> {
+fn final_states(text: &str) -> Option<BTreeMap<String, bool>> {
     if text.len() > 32768 {
         return None;
     }
-    let mut states = BTreeMap::new();
+    let mut lines = Vec::new();
     for (index, line) in text.lines().enumerate() {
         let (number, row) = line.split_once(':')?;
         if index >= 2 * MAX_ROWS || number.parse::<usize>().ok()? != index + 1 {
             return None;
         }
-        let mut fields = row.split_whitespace();
-        let id = fields.next()?;
-        let active = match fields.next()?.to_lowercase().as_str() {
-            "active" | "restored" | "reinstated" | "активен" | "восстановлен" => {
-                true
-            }
-            "cancelled" | "canceled" | "inactive" | "отменен" | "отменён" => false,
-            _ => return None,
+        lines.push(row.strip_prefix(' ').unwrap_or(row));
+    }
+    let mut states = BTreeMap::new();
+    let first = *lines.first()?;
+    // Keep headerless whitespace logs, including tabs. For a table require
+    // an explicit ID/status header and reject the entire read on a bad row.
+    let sep = first.chars().find(|c| matches!(c, ',' | '\t'));
+    let plain = first
+        .split_whitespace()
+        .nth(1)
+        .and_then(active_state)
+        .is_some();
+    if let Some(sep) = sep.filter(|_| !plain) {
+        let table = input::table(&lines.join("\n"), sep, &mut Budget::new()).ok()?;
+        let [key, status] = table.headers.as_slice() else {
+            return None;
         };
-        if !sql::label(id) || fields.next().is_some() {
+        if !matches!(
+            key.to_ascii_lowercase().as_str(),
+            "id" | "code" | "event_id" | "trip_id" | "route_id"
+        ) || !matches!(status.to_ascii_lowercase().as_str(), "state" | "status")
+        {
             return None;
         }
-        states.insert(id, active);
+        for item in table.rows {
+            let Value::Row(row, _) = item else {
+                return None;
+            };
+            let Value::Text(id) = row.get(key)? else {
+                return None;
+            };
+            let Value::Text(value) = row.get(status)? else {
+                return None;
+            };
+            if !sql::label(id) {
+                return None;
+            }
+            states.insert(id.to_string(), active_state(value)?);
+        }
+    } else {
+        for line in lines {
+            let mut fields = line.split_whitespace();
+            let id = fields.next()?;
+            let active = active_state(fields.next()?)?;
+            if !sql::label(id) || fields.next().is_some() {
+                return None;
+            }
+            states.insert(id.to_string(), active);
+        }
     }
     Some(states)
 }
@@ -140,9 +188,9 @@ pub(crate) fn route_update_conflict<'a>(
         final_states(text).is_some_and(|states| {
             states.into_iter().any(|(id, active)| {
                 if active {
-                    exclude.contains(id)
+                    exclude.contains(&id)
                 } else {
-                    used.is_some_and(|ids| ids.iter().any(|v| v.as_str() == Some(id)))
+                    used.is_some_and(|ids| ids.iter().any(|v| v.as_str() == Some(id.as_str())))
                 }
             })
         })

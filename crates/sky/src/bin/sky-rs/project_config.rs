@@ -111,7 +111,7 @@ pub fn attach(base: &Path, opts: &Opts, registration: &sky::json::JsonValue) -> 
         sky::mcp_server::codex_terminal_call("Use sky_run_plan and return its terminal receipt.")
     } else {
         sky::mcp_server::codex_terminal_call(
-            "Use sky_run or sky_run_plan and return the terminal candidate for review.",
+            "Use sky_run or sky_run_plan and return the terminal candidate for review. Inspect scope, check results and relevant diff. Expand review for risk, gaps or explicit requirements.",
         )
     };
     let mut instructions =

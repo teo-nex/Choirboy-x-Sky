@@ -11,7 +11,7 @@ struct Active {
     handle: thread::JoinHandle<()>,
 }
 
-const REMOTE_INSTRUCTIONS: &str = "Call sky_delegate once. If a brief exists, send only 'Follow <path>' plus missing constraints. Never auto-apply.";
+const REMOTE_INSTRUCTIONS: &str = "Call sky_delegate once. If a brief exists, send only 'Follow <path>' plus missing constraints. Inspect the receipt and relevant changes. Expand review for risk, gaps or requirements. Never auto-apply.";
 const EXEC_MS: u64 = sky::mcp_server::TERMINAL_TOOL_TIMEOUT_SECONDS * 1000;
 
 fn instructions(guide: ClientGuide) -> String {

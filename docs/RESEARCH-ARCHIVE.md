@@ -1,6 +1,6 @@
 # Earlier Sky studies and releases
 
-[Current v5 study](RESEARCH.md) · [Исследование v5](RESEARCH.ru.md)
+[5.0.8 RC4](RESULTS.md) · [Результаты 5.0.8 RC4](RESULTS.ru.md) · [5.0.2 SSH](RESEARCH.md) · [5.0.2 по SSH](RESEARCH.ru.md)
 
 These results belong to the versions and workloads named below. The model, parent agent and grading rules changed between studies.
 

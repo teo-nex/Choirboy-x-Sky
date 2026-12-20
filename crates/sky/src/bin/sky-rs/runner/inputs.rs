@@ -30,6 +30,20 @@ pub(crate) fn parse_max_context_bytes(opts: &Opts) -> Result<u64, String> {
     Ok(value)
 }
 
+const FOCUSED_EDIT_GUIDANCE: &str = "Work efficiently: locate the faulty code, read only the lines needed for the minimal edit, and batch that edit with code_verify(complete:true) in the same turn. Do not inspect unrelated files. Keep reasoning brief.";
+
+pub(super) fn append_edit_limits(goal: &mut String, limit: Option<usize>) {
+    let Some(limit) = limit else {
+        return;
+    };
+    goal.push_str(&format!(
+        "\nChange at most {limit} file{} in write_scope; leave all other granted files unchanged.",
+        if limit == 1 { "" } else { "s" }
+    ));
+    goal.push('\n');
+    goal.push_str(FOCUSED_EDIT_GUIDANCE);
+}
+
 pub(super) fn decode_task_stdin(bytes: &[u8]) -> Result<String, String> {
     if bytes.len() > 4000 {
         return Err("Task input exceeds 4000 UTF-8 bytes".into());
@@ -157,6 +171,15 @@ impl Plan {
     pub(super) fn prepare(base: &Path, opts: &Opts) -> Result<Self, String> {
         let timeout = parse_check_timeout(opts)?;
         let max_context_bytes = parse_max_context_bytes(opts)?;
+        let max_changed_files = match opts.one("max-changed-files") {
+            None => None,
+            Some(raw) => Some(
+                raw.parse::<usize>()
+                    .ok()
+                    .filter(|limit| (1..=64).contains(limit))
+                    .ok_or("--max-changed-files must be between 1 and 64")?,
+            ),
+        };
         let project = PathBuf::from(opts.one("project").ok_or("--project is required")?);
         let project =
             fs::canonicalize(&project).map_err(|e| format!("--project does not resolve: {e}"))?;
@@ -287,7 +310,7 @@ impl Plan {
             }
         }
 
-        let (goal, task_text) = match task_file {
+        let (mut goal, task_text) = match task_file {
             Some(name) => {
                 let text = contract::task_file_text(name, &selection, &scope.writable)?;
                 let mut goal = format!(
@@ -308,6 +331,7 @@ impl Plan {
                 (contract::inline_goal(task), task)
             }
         };
+        append_edit_limits(&mut goal, max_changed_files);
         if config.provider_name == "antigravity"
             && check_only
                 .iter()
@@ -339,6 +363,7 @@ impl Plan {
             goal,
             timeout,
             max_context_bytes,
+            max_changed_files,
         })
     }
 }

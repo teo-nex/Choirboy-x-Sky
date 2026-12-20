@@ -58,25 +58,25 @@ On `SUCCEEDED`, inspect the returned `verified_artifact` or open the candidate o
 
 ## Build and install
 
-Download the archive for your OS and the separate `SHA256SUMS` from the public release. The table gives the checksum command for each archive. Match its SHA-256 to the line with the exact archive name before extracting it. Run the install commands below from the extracted directory. Allow at least 5 GiB of free space on the installation volume for runs. [v5 Beta downloads](https://github.com/teo-nex/Sky/releases/tag/v0.1.0-beta.5.0.7) · [Latest release](https://github.com/teo-nex/Sky/releases/latest)
+Download the archive for your OS and the separate `SHA256SUMS` from the public release. The table gives the checksum command for each archive. Match its SHA-256 to the line with the exact archive name before extracting it. Run the install commands below from the extracted directory. Allow at least 5 GiB of free space on the installation volume for runs. [v5 Beta downloads](https://github.com/teo-nex/Sky/releases/tag/v0.1.0-beta.5.0.8) · [Latest release](https://github.com/teo-nex/Sky/releases/latest)
 
 | Platform | Check the downloaded archive |
 | --- | --- |
-| macOS Apple Silicon | `shasum -a 256 sky-native-0.1.0-beta.5.0.7-macos-arm64.tar.gz` |
-| Windows x64, PowerShell | `Get-FileHash -Algorithm SHA256 .\sky-native-0.1.0-beta.5.0.7-windows-x86_64.tar.gz` |
-| Linux x64 | `sha256sum sky-native-0.1.0-beta.5.0.7-linux-x86_64.tar.gz` |
+| macOS Apple Silicon | `shasum -a 256 sky-native-0.1.0-beta.5.0.8-macos-arm64.tar.gz` |
+| Windows x64, PowerShell | `Get-FileHash -Algorithm SHA256 .\sky-native-0.1.0-beta.5.0.8-windows-x86_64.tar.gz` |
+| Linux x64 | `sha256sum sky-native-0.1.0-beta.5.0.8-linux-x86_64.tar.gz` |
 
 On macOS or Linux, install and check the receipt in the same shell.
 
 ```sh
-SKY="$HOME/.sky-native-5.0.7/bin/sky-rs"
-./sky-rs install --prefix "$HOME/.sky-native-5.0.7" && "$SKY" verify
+SKY="$HOME/.sky-native-5.0.8/bin/sky-rs"
+./sky-rs install --prefix "$HOME/.sky-native-5.0.8" && "$SKY" verify
 ```
 
 In Windows PowerShell, keep this session open for setup.
 
 ```powershell
-$prefix = Join-Path $env:USERPROFILE '.sky-native-5.0.7'
+$prefix = Join-Path $env:USERPROFILE '.sky-native-5.0.8'
 $sky = Join-Path $prefix 'bin\sky-rs.exe'
 .\sky-rs.exe install --prefix $prefix
 if ($LASTEXITCODE -eq 0) { & $sky verify }
@@ -104,6 +104,8 @@ On macOS, for example:
 "$SKY" doctor
 "$SKY" agent-config              # Print MCP settings without modifying a client
 ```
+
+The worker selection leaves the main agent on its existing model. [Why use Luna 6](../README.md#why-luna-6) · [Cost by role](RESULTS.md)
 
 New ChatGPT installations select `gpt-6-luna` when listed, then `gpt-6.1-terra`. To select Sol or another listed model, pass its exact name with `--model`. Existing installations keep their configured model. ChatGPT setup opens the browser if no session exists and checks the requested model against the account's catalog. `chatgpt-login`, `chatgpt-models` and `chatgpt-logout` manage the same installation-local session. Doctor checks catalog membership without generating a completion. For an API-key installation, `doctor --check-model` does send one completion and can consume quota. The worker receives a per-run token, not the gateway key or OAuth access token.
 
@@ -215,8 +217,20 @@ Register the installed binary once per client. Open a new session after merging 
 
 | Parent | Registration |
 | --- | --- |
-| Codex | `agent-config --codex` updates the profile |
+| Codex | `agent-config --codex` updates the profile and installs `sky-info` and its prompt hook |
 | Pi, Oh My Pi, DSH, Hermes, OpenCode, Command Code | `agent-config --client pi --compact-replies` prints a fragment. Substitute `pi`, `omp`, `dsh`, `hermes`, `opencode` or `command-code` |
+
+In Sky 5.0.8, `install` bundles [a short reference skill](../crates/sky/skills/sky-info/SKILL.md) at `skills/sky-info/SKILL.md` inside the prefix. Only `agent-config --codex` registers it under the current `CODEX_HOME` or `~/.codex`. Plain `agent-config` only prints settings. Other skill-aware clients can import the bundled file manually.
+
+- `info_skill.status = installed` records the file on disk. Check `$sky-info` and `sky_delegate` in a new client session.
+- `preserved` means an existing skill directory was left alone. Compare it with the bundled file.
+- `unavailable` means MCP registration succeeded but the skill could not be written. Inspect the reported path and permissions.
+
+**Automatic activation.** When `info_hook.status` is `registered`, open [`/hooks`](https://learn.chatgpt.com/docs/hooks#review-and-trust-hooks), check the installed `sky-rs sky-info-hook` command and trust it. Try “Can Sky review this PR?” or “Show my API costs with and without Sky, including cache hits.” To turn automatic activation off, disable that hook in `/hooks`. You can still call `$sky-info` directly.
+
+Codex sends each prompt to this local `UserPromptSubmit` command. It adds the five bundled lines when you mention Sky, Скай or SkyBench. It stays silent on unrelated prompts and explicit `$sky-info` calls. The hook never stores the prompt, contacts a provider or dispatches work. The parent can follow the GitHub links when answering questions. Editing, removing or disabling the profile skill also silences the hook.
+
+Registration appends one group to `hooks.json` or uses `config.toml` when the profile already declares hooks there. See `info_hook.file`. Sky leaves existing trust and enablement settings alone. A `preserved` status indicates a pre-existing, edited or removed hook. A `skipped` status means Sky does not own the active skill. For `unavailable`, check the reported file error. Uninstall removes only the owned, unchanged hook and skill. A different installation's MCP entry and skill stay in place.
 
 Local session and fixed-policy servers automatically select compact receipts when the MCP handshake identifies Codex. Restart the client after upgrading. Existing registrations work unchanged. Anonymous clients retain full responses unless they explicitly opt in. Use `sky_result` with the original request ID to retrieve full usage. On fixed policies, `summary_only: false` requests a full direct receipt.
 
@@ -227,7 +241,7 @@ Local session and fixed-policy servers automatically select compact receipts whe
   "sky": {
     "mode": "primary",
     "description": "Delegate scoped project work to Sky",
-    "prompt": "Use Sky within the requested scope. Report the terminal state and checks. A prepared candidate still needs review before application."
+    "prompt": "Use Sky for code, tests and PR review. Delegate once, check the receipt and relevant diff. Expand for risk, gaps or explicit requirements. Never auto-apply."
   }
 }
 ```
@@ -358,14 +372,37 @@ The following example shows the **arguments** for the `sky_delegate` tool. Repla
 | `project`, `request_id`, `task` | Absolute project directory, an ID of 1–64 ASCII letters, digits, underscores or hyphens, and a nonblank task of up to 1,000 Unicode characters. Put longer instructions in a selected input file. |
 | `read`, `check_inputs` | Exact project-relative paths to existing read-only files. Include imports and fixtures the check needs. Use `check_inputs` for files the checks depend on. |
 | `write`, `create` | Existing files the worker may edit and new files it may create. Declare 1–64 writable paths in total. For a new file in a subdirectory, select an existing input in that directory or one of its descendants. |
+| `source_set` | Alternative to `read`, `write` and `create` for a single-file fix in one package, with a literal target or a worker-selected file. See below. |
 | `checks` | One to sixteen commands to run in the configured check environment. |
 | `return_file` | Optional path from `write` or `create`. A successful receipt can include up to 4,096 bytes of verified UTF-8 content inline. |
 
 Session delegation snapshots only selected files. Its working set is bounded at 2,048 files, 4 MiB per file and 32 MiB total. The worker context has a separate default ceiling of 192,000 bytes. For a CLI job that should also snapshot just the declared files, pass `run --scoped`. [Worker context and model grants](#other-native-commands)
 
+If the parent knows the package and a distinctive string but not the exact file, it can send one `sky_delegate` request without first listing or searching the package:
+
+```json
+{
+  "project": "/absolute/path/to/project",
+  "request_id": "parser-1",
+  "task": "Make parse_record handle empty fields.",
+  "source_set": {"files": "records/*.py", "edit_contains": "def parse_record("},
+  "check_inputs": ["test_records.py"],
+  "checks": ["python3 -B -m unittest test_records"]
+}
+```
+
+In Sky 5.0.8, `files` selects non-hidden UTF-8 source files in one directory (`*.py` for the project root). Supported suffixes include `py`, `rs`, `go`, `js`, `jsx`, `ts`, `tsx`, `java`, `kt`, `swift`, `c`, `h`, `cc`, `cpp`, `hpp`, `rb`, `php` and `cs`. Sky scans up to 2,048 directory entries without descending into subdirectories. Files in `check_inputs` remain pinned for verification and are excluded from target selection, even if they contain the literal. If no eligible files remain, Sky stops before inference.
+
+- Supply `edit_contains` to grant writes to the only file containing a case-sensitive, single-line literal. It must fit in 256 UTF-8 bytes and have at least three bytes after trimming whitespace. Comments and strings count. Zero or multiple matching files stop the request before inference.
+- Omit `edit_contains` to let the worker choose among up to 64 eligible files. Sky permits at most one changed file. The native model receives instructions to make a minimal edit and batch verification. The Antigravity CLI receives the limit in both the prompt and `SKY-BRIEF.md`, and Sky runs the checks itself. Sky rejects a candidate that exceeds the limit.
+
+Use exact paths if only part of the group may be shared. Sky saves the resolved paths with the job. Replaying a request never expands the group again. Explicitly granting write access to a check input remains an error.
+
 Check snapshots exclude `.git`, including the index. Use checks that read the selected files directly. Sky rejects plain `git diff --check` before inference. A raw `git diff --no-index --check` can return 1 even for a clean edit, which would fail the check. Prefer a file linter or a project test that exits zero on success.
 
-Wait for the `sky_delegate` reply. With `state: SUCCEEDED`, inspect the files in the directory named by `candidate` and review the check results. MCP leaves the source project untouched. Windows requires manual transfer after review.
+Make a single `sky_delegate` call and wait for the reply. Require a successful MCP result and `state: SUCCEEDED`. Inspect the check results, changed paths and relevant diff under `candidate`. Use the existing checks as evidence. Expand review if the change is risky, the evidence is incomplete or there is a specific requirement. MCP leaves the source project untouched. Apply only authorized changes. On Windows transfer them manually. Verify the affected behavior after transfer.
+
+For a [PR review](pr-review.md), pass a pinned diff via `read` and authorize only a findings report in `create`. Verify the cited evidence before relying on it. Use a separate task for any requested code changes.
 
 If the client disconnects after the native worker started, reconnect to the same installation. Call `sky_result` with the original project and ID, for example `{"project":"/absolute/path/to/project","request_id":"empty-search-1"}`. The worker can finish and save its receipt after disconnection. The full `sky_result` reply exposes the current `state` and a `final` record when available. After `SUCCEEDED`, read `final.result.candidate` and `final.result.checks`. `sky_status` reports state and `sky_cancel` requests cancellation. Use a new ID when changing the task, scope or checks. Starting another delegation with a new ID can spend a second worker budget.
 
@@ -381,7 +418,7 @@ For Docker and Podman, Sky checks that each required check command exists in the
 - `connect --codex --codex-handoff-only` with an explicit project scope installs the read-only plan profile. Reconnect with the project or the policy path and digest. Connection checks use zero model calls.
 - Codex integration places the Sky block at the start of the active root instructions, including a nonempty `AGENTS.override.md`. After editing that file, remove the whole block from its opening through closing HTML comment and keep your own changes. Run `agent-remove --project PATH` again to finish removal. Project removal preserves independently issued fixed policies. For older registrations with uncertain policy ownership, the operator can explicitly revoke a leftover policy by digest.
 - `serve --session-projects` supports bounded delegation to the active project, using the configured worker model and a default ceiling of 192,000 context bytes. The operator can append `--allow-model NAME` (repeat per permitted model) and `--max-context-bytes N` (1–512,000) to the MCP server launch arguments. Each `sky_delegate` request may select a granted model and a context limit within the ceiling. With no requested limit it receives the smaller of 192,000 and the operator ceiling. `serve --policy PATH --policy-sha256 HASH` launches only native workers. `connect`, `onboard`, and `demo --allow-model-calls` provide fixed-policy setup and a disposable task.
-- `benchmark --against codex --codex-home DIR --model NAME --allow-model-calls` runs **two real model-backed arms** and writes `BENCHMARK.json`. It is not part of installation or readiness checks. The author's [core benchmarks](NATIVE-RUST-BENCHMARKS.md) remain development tools, not installation dependencies. The report exposes coverage in `usage.state` and origin in `usage.usage_evidence`. When both arms pass, `sky_minus_codex_tokens` includes each input, output or cached-input delta for which all three participants report that counter on every attempt. A missing output count can leave input and cache deltas intact. The arm receipts retain any partial sums and estimates. The legacy `worker_reasoning_effort` and the explicit `worker_reasoning.configured` both contain the configured worker effort. `worker_reasoning.recorded_request_fields` counts included levels, omitted fields and unknown values across recorded worker requests. With no route receipts this field is `null`. The provider’s actual choice is unknown and appears as `worker_reasoning.provider_selected: null`.
+- `benchmark --against codex --codex-home DIR --model NAME --allow-model-calls` runs **two real model-backed arms** and writes `BENCHMARK.json`. [Price the saved report offline](BENCHMARKS.md) with the actual model rates and cache counters. It is not part of installation or readiness checks. The author's [core benchmarks](NATIVE-RUST-BENCHMARKS.md) remain development tools, not installation dependencies. The report exposes coverage in `usage.state` and origin in `usage.usage_evidence`. When both arms pass, `sky_minus_codex_tokens` includes each input, output or cached-input delta for which all three participants report that counter on every attempt. A missing output count can leave input and cache deltas intact. The arm receipts retain any partial sums and estimates. The legacy `worker_reasoning_effort` and the explicit `worker_reasoning.configured` both contain the configured worker effort. `worker_reasoning.recorded_request_fields` counts included levels, omitted fields and unknown values across recorded worker requests. With no route receipts this field is `null`. The provider’s actual choice is unknown and appears as `worker_reasoning.provider_selected: null`.
 - `uninstall --yes` requires a verified installation receipt. Nonempty run evidence requires explicit `--purge`. On Windows invoke uninstall from the original binary outside the installation.
 
 ## Verification boundary

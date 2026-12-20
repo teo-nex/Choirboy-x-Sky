@@ -180,6 +180,39 @@ fn last_failed_check_from_turns_requires_a_matching_verify_and_clears_after_succ
 }
 
 #[test]
+fn bounded_edit_goal_requests_a_focused_batched_change() {
+    let mut goal = "base".to_string();
+    append_edit_limits(&mut goal, None);
+    assert_eq!(goal, "base");
+    append_edit_limits(&mut goal, Some(1));
+    assert!(goal.contains("Change at most 1 file in write_scope"));
+    assert!(goal.ends_with("batch that edit with code_verify(complete:true) in the same turn. Do not inspect unrelated files. Keep reasoning brief."));
+    let mut two = "base".to_string();
+    append_edit_limits(&mut two, Some(2));
+    assert!(two.contains("Change at most 2 files in write_scope"));
+}
+
+#[test]
+fn changed_file_count_tracks_only_differing_writable_snapshots() {
+    let temp = util::TempDir::new().unwrap();
+    let project = temp.path();
+    fs::write(project.join("a.txt"), "old a").unwrap();
+    fs::write(project.join("b.txt"), "old b").unwrap();
+    fs::write(project.join("readonly.txt"), "old r").unwrap();
+    let names = vec!["a.txt".into(), "b.txt".into(), "readonly.txt".into()];
+    let selected = selection::select(project, Some(&names)).unwrap();
+    let writable = vec!["a.txt".into(), "b.txt".into()];
+    let mut snaps = selected.files.clone();
+    assert_eq!(changed_file_count(&selected, &writable, &snaps), 0);
+    snaps.get_mut("readonly.txt").unwrap().sha256 = "changed".into();
+    assert_eq!(changed_file_count(&selected, &writable, &snaps), 0);
+    snaps.get_mut("a.txt").unwrap().sha256 = "changed".into();
+    assert_eq!(changed_file_count(&selected, &writable, &snaps), 1);
+    snaps.get_mut("b.txt").unwrap().sha256 = "changed".into();
+    assert_eq!(changed_file_count(&selected, &writable, &snaps), 2);
+}
+
+#[test]
 fn check_timeout_range_is_validated_upfront() {
     let mut opts = Opts::default();
     opts.values.insert("check-timeout".into(), vec!["0".into()]);

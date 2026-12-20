@@ -1,5 +1,5 @@
 //! Safe, idempotent registration of a stdio MCP server in a Codex profile.
-use super::{Opts, config, install, util};
+use super::{Opts, config, info_hook, info_skill, install, util};
 use sky::json::JsonValue;
 use toml_edit::{DocumentMut, Item, TableLike};
 const MAX_CONFIG_BYTES: usize = 1_048_576;
@@ -268,7 +268,7 @@ fn matches_entry(current: &Item, wanted: &dyn TableLike) -> bool {
 
 pub const RECORD_DIR: &str = "codex-registrations";
 
-fn profile_path() -> Result<PathBuf, String> {
+pub(super) fn profile_path() -> Result<PathBuf, String> {
     let home = std::env::var_os("CODEX_HOME")
         .map(PathBuf::from)
         .or_else(|| {
@@ -316,7 +316,7 @@ fn record_profile(
             return Ok(());
         }
     }
-    let record = util::obj(vec![
+    let mut record = util::obj(vec![
         (
             "path",
             util::s(path.to_str().ok_or("Invalid Codex config path")?),
@@ -328,6 +328,11 @@ fn record_profile(
             wait_origin.map(util::s).unwrap_or(JsonValue::Null),
         ),
     ]);
+    for key in [info_skill::KEY, info_hook::KEY] {
+        if let Some(value) = old.as_ref().and_then(|(r, _)| r.get(key)) {
+            util::set_field(&mut record, key, value.clone());
+        }
+    }
     let hash = old.map(|(_, hash)| hash);
     util::write_operator_file(
         &dest,
@@ -343,7 +348,7 @@ fn configure_profile(
     path: &Path,
     addition: &str,
     env_vars: &[String],
-) -> Result<(), String> {
+) -> Result<(JsonValue, JsonValue), String> {
     let home = path.parent().ok_or("Missing Codex home")?;
     util::ensure_dir(home, 0o700)?;
     // Store a normalized path so uninstall works with another CODEX_HOME.
@@ -358,10 +363,8 @@ fn configure_profile(
         .unwrap_or_default();
     let text = std::str::from_utf8(original).map_err(|_| "Invalid Codex configuration")?;
     let mut doc = parse(text)?;
-    let receipt = util::read_operator_file(
-        &base.join(RECORD_DIR).join(record_name(&path)?),
-        MAX_CONFIG_BYTES,
-    )?;
+    let receipt_file = base.join(RECORD_DIR).join(record_name(&path)?);
+    let receipt = util::read_operator_file(&receipt_file, MAX_CONFIG_BYTES)?;
     let receipt = receipt
         .map(|(bytes, _)| {
             util::parse_json(
@@ -409,7 +412,17 @@ fn configure_profile(
         let expected = old.as_ref().map(|(bytes, _)| sky::sha256::hex(bytes));
         util::write_operator_file(&path, &bytes, expected.as_deref(), MAX_CONFIG_BYTES, 0o600)?;
     }
-    Ok(())
+    let skill = info_skill::register(
+        path.parent().ok_or("Missing Codex home")?,
+        &receipt_file,
+        MAX_CONFIG_BYTES,
+    );
+    let hook = if util::get_str(&skill, "status") == Some("installed") {
+        info_hook::register(base, &path, &receipt_file)
+    } else {
+        util::obj(vec![("status", util::s("skipped"))])
+    };
+    Ok((skill, hook))
 }
 
 pub fn configure(base: &Path, opts: &Opts) -> Result<JsonValue, String> {
@@ -423,13 +436,15 @@ pub fn configure(base: &Path, opts: &Opts) -> Result<JsonValue, String> {
         (
             "prompt",
             util::s(sky::mcp_server::codex_terminal_call(
-                "Use sky_delegate with the current absolute project path, exact files, and acceptance checks. Review the verified candidate before applying.",
+                "Call sky_delegate once with the absolute project, scope and focused checks. Inspect the receipt and relevant diff. Expand review only for risk, gaps or requirements. Never auto-apply.",
             )),
         ),
     ]);
     if opts.flag("codex") {
         let path = profile_path()?;
-        configure_profile(&base, &path, &addition, &entry.env_vars)?;
+        let (skill, hook) = configure_profile(&base, &path, &addition, &entry.env_vars)?;
+        util::set_field(&mut result, "info_skill", skill);
+        util::set_field(&mut result, "info_hook", hook);
         util::set_field(
             &mut result,
             "configured_path",
@@ -439,14 +454,15 @@ pub fn configure(base: &Path, opts: &Opts) -> Result<JsonValue, String> {
     Ok(result)
 }
 
+// Returning false protects the skill if another Sky installation replaced this one.
 fn detach_profile(
     path: &Path,
     addition: &str,
     created: bool,
     wait_origin: Option<&str>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let Some((bytes, _)) = util::read_operator_file(path, MAX_CONFIG_BYTES)? else {
-        return Ok(());
+        return Ok(true);
     };
     let text = std::str::from_utf8(&bytes).map_err(|_| "Invalid Codex configuration")?;
     let mut doc = parse(text)?;
@@ -462,7 +478,7 @@ fn detach_profile(
         if current.get("command").and_then(Item::as_str)
             != wanted.get("command").and_then(Item::as_str)
         {
-            return Ok(());
+            return Ok(false);
         }
         return Err(format!(
             "Sky registration in {} was edited; remove its entry before uninstall",
@@ -472,7 +488,7 @@ fn detach_profile(
     let updated = if current.is_none() {
         // The MCP block can be removed separately from the profile setting.
         if wait_origin.is_none() {
-            return Ok(());
+            return Ok(true);
         }
         text.to_owned()
     } else if let Some(before) = text.strip_suffix(&format!("\n\n{addition}")) {
@@ -489,7 +505,7 @@ fn detach_profile(
     let updated = if codex_wait::uninstall(&mut remaining, wait_origin) {
         codex_wait::render(&remaining, &updated)
     } else if updated == text {
-        return Ok(());
+        return Ok(true);
     } else {
         updated
     };
@@ -507,7 +523,8 @@ fn detach_profile(
             MAX_CONFIG_BYTES,
             0o600,
         )
-    }
+    }?;
+    Ok(true)
 }
 
 pub fn detach(base: &Path) -> Result<(), String> {
@@ -535,12 +552,15 @@ pub fn detach(base: &Path) -> Result<(), String> {
                 .get("created")
                 .and_then(JsonValue::as_bool)
                 .ok_or("Invalid Codex receipt")?;
-            detach_profile(
+            info_hook::detach(base, &path, &record)?;
+            if detach_profile(
                 &path,
                 &addition,
                 created,
                 util::get_str(&record, "wait_origin"),
-            )?;
+            )? {
+                info_skill::detach(path.parent().ok_or("Missing Codex home")?, &record);
+            }
         }
     } else if base.join("config.json").is_file() {
         // Older versions wrote no receipt. Recognize their exact session
