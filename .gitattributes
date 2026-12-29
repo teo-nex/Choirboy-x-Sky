@@ -5,3 +5,8 @@ site/research/downloads/*.pdf binary
 
 # Preserve the canonical Choirboy SHA-256 on all platforms.
 /crates/sky/choirboy/** text eol=lf
+
+# Preserve the byte hashes of published study helpers on every OS.
+/research/project-v359-*/*.py text eol=lf
+/research/project-v359-*/profile.json text eol=lf
+/research/v348-oci-support/*.py text eol=lf
