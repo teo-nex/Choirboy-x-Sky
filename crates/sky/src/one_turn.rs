@@ -60,25 +60,28 @@ pub fn run_with_tool_limit(
         .budgets
         .context_chars
         .min(prepared.policy().budgets.context_chars) as usize;
-    run_with_limits(
+    run_with_notices(
         client,
         messages,
         tools,
         deadline,
         cancel,
         max_tool_calls,
-        limit,
+        crate::model_wire::Notices {
+            limit,
+            ..Default::default()
+        },
     )
 }
 
-pub(crate) fn run_with_limits(
+pub(crate) fn run_with_notices(
     client: &Client,
     messages: &JsonValue,
     tools: &mut Tools,
     deadline: impl Into<Deadline>,
     cancel: &AtomicBool,
     max_tool_calls: usize,
-    max_context_bytes: usize,
+    mut notices: crate::model_wire::Notices<'_>,
 ) -> Outcome {
     let deadline: Deadline = deadline.into();
     let effective_deadline = deadline.min(tools.deadline());
@@ -186,12 +189,23 @@ pub(crate) fn run_with_limits(
     } else {
         crate::model_economy::order_eager_tools(&mut tools_arg);
     }
+    let wire_limit = notices.limit;
+    notices.limit = crate::choirboy::history_budget(wire_limit).unwrap_or(0);
+    notices.apply(&mut wire_messages);
     crate::model_wire::render_in_place(&mut wire_messages);
+    #[cfg(feature = "study-source-prefill-core")]
+    if !policy.prefill_sources
+        && !policy.prefill_references
+        && std::env::var("SKY_STUDY_PREFILL_CORE").as_deref() != Ok("1")
+        && let Ok(path) = std::env::var("SKY_PREFIX_READ")
+    {
+        crate::model_loop::source_prefill::prefix_view(&mut wire_messages, &path);
+    }
     crate::model_names::rename_messages(&mut wire_messages);
     let wire_tools = crate::model_names::tools(&tools_arg);
     let mut rejected = None;
     let model_started = std::time::Instant::now();
-    let reply = crate::choirboy::attach(&mut wire_messages, max_context_bytes)
+    let reply = crate::choirboy::attach(&mut wire_messages, wire_limit)
         .map_err(str::to_owned)
         .and_then(|()| {
             client.complete_with_rejected_json(

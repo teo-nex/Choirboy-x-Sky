@@ -17,6 +17,8 @@ pub const TOOL_FAILED: &str = "TOOL_FAILED";
 pub const SESSION_TERMINAL: &str = "SESSION_TERMINAL";
 pub const PROTOCOL_ERROR: &str = "PROTOCOL_ERROR";
 pub const TURN_BUDGET_EXCEEDED: &str = "TURN_BUDGET_EXCEEDED";
+pub const NATIVE_SUBPROCESS_DENIED: &str = "NATIVE_SUBPROCESS_DENIED";
+pub const NO_VERIFY_PROGRESS: &str = "NO_VERIFY_PROGRESS";
 pub const CANCELLED: &str = "CANCELLED";
 pub const DEADLINE_EXCEEDED: &str = "DEADLINE_EXCEEDED";
 pub const INVALID_TURN: &str = "INVALID_TURN";
@@ -40,8 +42,10 @@ mod character_review;
 mod completion;
 mod evidence;
 mod history;
+mod pressure;
 mod recovery;
 mod resume;
+mod verification;
 
 use briefing::compile_briefing_messages;
 use completion::*;
@@ -50,7 +54,7 @@ use history::*;
 pub use resume::run_resume;
 #[cfg(feature = "study-source-prefill-core")]
 #[path = "source_prefill.rs"]
-mod source_prefill;
+pub(crate) mod source_prefill;
 
 pub fn run(
     client: &Client,
@@ -101,9 +105,11 @@ struct Session<'a> {
     limits: Limits,
     submission: Submission<'a>,
     messages: JsonValue,
+    initial_messages: usize,
     turns: Vec<one_turn::Outcome>,
     used_calls: usize,
     notice: BudgetNotices,
+    repair_hints: Vec<(usize, &'static str)>,
     corrections: Corrections,
     review_round: u64,
 }
@@ -131,9 +137,11 @@ pub(crate) fn run_with_submission(
         limits,
         submission,
         messages: JsonValue::Array(Vec::new()),
+        initial_messages: 0,
         turns: Vec::new(),
         used_calls: 0,
         notice: BudgetNotices::default(),
+        repair_hints: Vec::new(),
         corrections: Corrections::default(),
         review_round: 0,
     };
@@ -165,15 +173,28 @@ impl Session<'_> {
                 Next::Complete => return Ok(()),
                 Next::Retry => continue,
                 Next::Committed(turn) => {
-                    if stalled_on_read(&self.turns) {
-                        return Err("NO_READ_PROGRESS".into());
-                    }
+                    let repair_hint = verification::review(&self.turns)?
+                        .or_else(|| pressure::repeated_invalid_compute(&self.turns))
+                        .or_else(|| pressure::check_after_investigation(&self.turns))
+                        .or_else(|| {
+                            pressure::before_first_edit(
+                                &self.turns,
+                                &tools.prepared().authority().draft,
+                            )
+                        })
+                        .or_else(|| pressure::read_pressure(&self.turns));
                     if let ToolTurn::Verified { history_retained } = turn
                         && self.accept_submission(tools, until, cancel, history_retained)?
                     {
                         return Ok(());
                     }
                     self.require_next_turn(self.turns.len())?;
+                    if let Some(hint) = self.final_submission_hint().or(repair_hint) {
+                        // Only one reminder per round. A pending budget notice
+                        // can be delivered on the following tool round trip.
+                        verification::remember(&mut self.repair_hints, &self.messages, hint);
+                        continue;
+                    }
                     append_budget_notice(
                         &mut self.messages,
                         &self.limits,
@@ -203,7 +224,6 @@ impl Session<'_> {
             return Err(INVALID_ARGUMENT.into());
         }
         model_history::validate_initial(messages, limits.max_context_bytes)?;
-        // Reserve the fixed memory message before planning pre-reads and compacting history.
         limits.max_context_bytes = crate::choirboy::history_budget(limits.max_context_bytes)?;
         let mut compiled = compile_briefing_messages(
             &tools.prepared().authority().draft,
@@ -219,6 +239,7 @@ impl Session<'_> {
         }
 
         model_history::validate_compiled(&compiled, limits.max_context_bytes)?;
+        self.initial_messages = compiled.as_array().ok_or(PROTOCOL_ERROR)?.len();
         self.messages = compiled;
         #[cfg(feature = "study-source-prefill-core")]
         {
@@ -235,6 +256,33 @@ impl Session<'_> {
         #[cfg(not(feature = "study-source-prefill-core"))]
         let _ = (effective_deadline, cancel);
         Ok(())
+    }
+
+    // A previous percentage reminder may still show several turns or calls.
+    // Use the last tool result to warn a worker that must submit explicitly.
+    fn final_submission_hint(&self) -> Option<&'static str> {
+        if matches!(self.submission, Submission::Optional) {
+            return None;
+        }
+        match self.limits.max_tool_calls.checked_sub(self.used_calls) {
+            Some(1) => {
+                return Some(
+                    "One tool call left. Only code_verify complete:true can submit a finished candidate within this budget. An edit plus verification costs two calls.",
+                );
+            }
+            Some(2) => {
+                return Some(
+                    "Two tool calls left. If ready, submit with code_verify complete:true. A final edit and verification use both calls, even when combined. Keep all checks intact.",
+                );
+            }
+            _ => {}
+        }
+        if self.limits.max_turns.checked_sub(self.turns.len()) == Some(1) {
+            return Some(
+                "Last model turn. Finish required edits and submit with code_verify complete:true in this batch. Keep all checks intact.",
+            );
+        }
+        None
     }
 
     fn require_next_turn(&self, consumed: usize) -> Result<(), String> {
@@ -271,14 +319,18 @@ impl Session<'_> {
             return Err("TOOL_BUDGET_EXCEEDED".into());
         }
         self.corrections.reserve_report_request()?;
-        let outcome = one_turn::run_with_limits(
+        let outcome = one_turn::run_with_notices(
             client,
             &self.messages,
             tools,
             until,
             cancel,
             remaining,
-            wire_limit,
+            crate::model_wire::Notices {
+                budget: self.notice.indices(),
+                repairs: &self.repair_hints,
+                limit: wire_limit,
+            },
         );
         turn::finish(number, started, &outcome);
         Ok(outcome)
@@ -314,7 +366,7 @@ impl Session<'_> {
             }
         }
         if let Some(error) = &turn.error {
-            return self.correct_invalid(turn, error);
+            return self.with_pressure_relief(|s, compact| s.correct_invalid(turn, error, compact));
         }
         if !recovery::results_accepted(
             turn,
@@ -335,7 +387,7 @@ impl Session<'_> {
             return Err(PROTOCOL_ERROR.into());
         }
         if count == 0 {
-            return self.on_text(turn);
+            return self.with_pressure_relief(|s, _| s.on_text(turn));
         }
         self.used_calls = self.used_calls.checked_add(count).ok_or(PROTOCOL_ERROR)?;
         if tools.is_terminal() {
@@ -344,24 +396,34 @@ impl Session<'_> {
         if !recovery::ids_match(turn) {
             return Err(PROTOCOL_ERROR.into());
         }
-        match commit_projected_tool_turn(
-            &mut self.notice,
-            &mut self.messages,
-            turn,
-            projected_results,
-            complete,
-            CommitLimits {
-                budget: bytes,
-                deadline: until,
-                cancel,
-            },
-        ) {
-            Ok(decision) => Ok(Next::Committed(decision)),
+        let mut projected = Some(projected_results);
+        let step = self.with_pressure_relief(|s, _| {
+            let results = match projected.take() {
+                Some(first) => first,
+                None => pressure::compact_results(turn, selected, result_budget)?,
+            };
+            commit_projected_tool_turn(
+                &mut s.notice,
+                &mut s.messages,
+                turn,
+                results,
+                complete,
+                CommitLimits {
+                    budget: bytes,
+                    deadline: until,
+                    cancel,
+                },
+            )
+            .map(Next::Committed)
+            .map_err(str::to_owned)
+        });
+        match step {
+            Ok(decision) => Ok(decision),
             Err(error) => {
                 if error == CONTEXT_LIMIT {
                     report_history_limit(&self.messages, bytes);
                 }
-                self.invalid_history(error)
+                self.invalid_history(&error)
             }
         }
     }

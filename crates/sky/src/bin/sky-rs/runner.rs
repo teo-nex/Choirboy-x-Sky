@@ -43,7 +43,7 @@ use finish::{
     terminal_failure_result, write_terminal_failure,
 };
 pub(super) use inputs::{expand_mcp_inputs, parse_max_context_bytes};
-use preflight::MISSING_TOOL_HINT;
+use preflight::{MISSING_TOOL_HINT, refine_missing_tool_hint};
 use process::WorkerExit;
 use usage::{run_usage, worker_observations};
 
@@ -61,6 +61,7 @@ struct Plan {
     scope: selection::Scope,
     baselines: BTreeMap<String, String>,
     check_only: BTreeSet<String>,
+    prefix_read: Option<String>,
     task_text: String,
     goal: String,
     timeout: u64,

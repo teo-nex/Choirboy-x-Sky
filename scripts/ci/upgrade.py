@@ -12,6 +12,12 @@ import tomllib
 
 # Pinned archive checksums from previous release manifests.
 ARCHIVES = {
+    "sky-native-0.1.0-beta.5.0.10-linux-x86_64.tar.gz": "192c075a9529a6ac5666fc18b3a2ef3144bd2101673ee464818c9918d1937a5e",
+    "sky-native-0.1.0-beta.5.0.10-macos-arm64.tar.gz": "fde0a870b56d94d014a145bef19afa6d4e3b9944b2864075a7efe2a919e0f7e2",
+    "sky-native-0.1.0-beta.5.0.10-windows-x86_64.tar.gz": "d843712ad120a95c1c97089b8a86cdf6d366f7b3d01732c55f94e7d14a134447",
+    "sky-native-0.1.0-beta.5.0.9-linux-x86_64.tar.gz": "869a751667ecc2e1f06559c7223615e75ed4ca372a214738d1de64a8a210c767",
+    "sky-native-0.1.0-beta.5.0.9-macos-arm64.tar.gz": "6dcb3bf2e89f32bf03e75b2b3bbaa7d3a9a6c4dd9118c03bdb31dc473886de8f",
+    "sky-native-0.1.0-beta.5.0.9-windows-x86_64.tar.gz": "5ad7cb51c15b2018ab5fa6c0a06daceff495df81a562ed4cc199359341378f03",
     "sky-native-0.1.0-beta.5.0.8-linux-x86_64.tar.gz": "f4661f6edf74fff85659f7670a5f134f85ee5b4f258f44a1a75991f7d1efa955",
     "sky-native-0.1.0-beta.5.0.8-macos-arm64.tar.gz": "071388144ce9ea01b3b8ccdd5abf15a8bd6487bf75028b30d377886a9b8a1125",
     "sky-native-0.1.0-beta.5.0.8-windows-x86_64.tar.gz": "bb61ba1bd915e933b764c5d3986bf1fa539f164f9584df0e7f4be8a3541e8303",
@@ -92,13 +98,16 @@ def check_upgrade(previous, candidate, root):
     require("Existing Sky registration differs" in error, "Expected registration conflict")
     require(config.read_bytes() == old_config, "Conflict modified the active registration")
 
-    prior_hook = cli(first, "--version")["version"] == "0.1.0-beta.5.0.8"
+    prior_hook = cli(first, "--version")["version"] in ("0.1.0-beta.5.0.8", "0.1.0-beta.5.0.9", "0.1.0-beta.5.0.10")
     if prior_hook:
         old_hooks = (home / "hooks.json").read_bytes()
+        skill = Path("skills/sky-info/SKILL.md")
+        old_skill = (home / skill).read_bytes()
         cli(current, "agent-config", "--base", new, "--codex", "--unregister", rejected=True)
         require(config.read_bytes() == old_config, "Wrong prefix changed the active profile")
         cli(current, "agent-config", "--base", old, "--codex", "--unregister")
         require(config.read_bytes() == initial, "Removing the old MCP touched other settings")
+        require(not (home / skill).exists(), "Previous managed skill left in the profile")
         cli(current, "agent-config", "--base", new, "--codex")
     else:
         # Legacy upgrades used the documented manual replacement of this table.
@@ -108,6 +117,8 @@ def check_upgrade(previous, candidate, root):
     for _ in range(2):
         installed = cli(current, "agent-config", "--base", new, "--codex")
         require(config.read_bytes() == merged, "Registration is not idempotent")
+    if prior_hook:
+        require((home / skill).read_bytes() == (new / skill).read_bytes(), "Stale profile skill")
     require(installed["info_hook"]["status"] == "registered", "Missing Sky info hook")
 
     def skill_context():
@@ -133,8 +144,15 @@ def check_upgrade(previous, candidate, root):
     cli(first, "agent-config", "--base", old, "--codex")
     if prior_hook:
         require((home / "hooks.json").read_bytes() == old_hooks, "Rollback changed the previous hook")
+        require((home / skill).read_bytes() == old_skill, "Rollback changed the previous skill")
     require(config.read_bytes() == old_config, "Rollback changed the previous registration")
     require(not skill_context(), "Inactive Sky installation still injects skill on rollback")
+    if prior_hook:
+        # Exercise removal again after rollback, this time with an operator edit.
+        edited = old_skill + b"\nLocal customization\n"
+        (home / skill).write_bytes(edited)
+        cli(current, "agent-config", "--base", old, "--codex", "--unregister")
+        require((home / skill).read_bytes() == edited, "Removed a customized profile skill")
     return {"from": cli(first, "--version")["version"],
             "to": cli(current, "--version")["version"], "rollback": True, "hook_silent_after_rollback": True}
 

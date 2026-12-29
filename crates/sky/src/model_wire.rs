@@ -325,6 +325,141 @@ pub(crate) fn render(messages: &J) -> J {
     view
 }
 
+#[derive(Default)]
+pub(crate) struct Notices<'a> {
+    pub budget: &'a [usize],
+    pub repairs: &'a [(usize, &'static str)],
+    pub limit: usize,
+}
+
+impl Notices<'_> {
+    pub(crate) fn apply(self, view: &mut J) {
+        fold_notices(view, self.budget);
+        if self.repairs.is_empty() {
+            return;
+        }
+        // Checkpoints omit repair hints. Charge any new metadata to remaining
+        // space without displacing evidence or changing the sealed history.
+        let Ok(used) = crate::model_tool_result::canonical_len(view, self.limit) else {
+            return;
+        };
+        let mut room = self.limit.saturating_sub(used);
+        let J::Array(items) = view else { return };
+        let mut tools = items
+            .iter_mut()
+            .filter(|m| m.get("role").and_then(J::as_str) == Some("tool"))
+            .enumerate();
+        for &(ordinal, hint) in self.repairs {
+            if let Some((_, tool)) = tools.find(|(i, _)| *i == ordinal) {
+                attach_notice(tool, hint, &mut room);
+            }
+        }
+    }
+}
+
+fn attach_notice(tool: &mut J, note: &str, room: &mut usize) -> bool {
+    if tool.get("role").and_then(J::as_str) != Some("tool") {
+        return false;
+    }
+    let J::Object(fields) = tool else {
+        return false;
+    };
+    let Some((_, J::String(content))) = fields.iter_mut().find(|(k, _)| k == "content") else {
+        return false;
+    };
+    let Ok(J::Object(mut result)) = json::parse(content) else {
+        return false;
+    };
+    if result.iter().any(|(key, _)| key == "sky_notice") {
+        return false;
+    }
+    result.push(("sky_notice".into(), J::String(note.into())));
+    let updated = json::stringify(&J::Object(result));
+    let size = |text: &str| json::escaped_len(text, usize::MAX).unwrap_or(usize::MAX);
+    let extra = size(&updated).saturating_sub(size(content));
+    if extra > *room {
+        return false;
+    }
+    *room -= extra;
+    *content = updated;
+    true
+}
+
+// A runtime reminder belongs to the tool round trip. A standalone user
+// message would open a new provider turn and discard its routing hint.
+// Only this run's tracked positions are eligible, never user-supplied text.
+// Fold before rendering so even a literal read body stays byte-for-byte intact.
+pub(crate) fn fold_notices(view: &mut J, notices: &[usize]) {
+    let J::Array(items) = view else { return };
+    for &index in notices.iter().rev() {
+        if index == 0 || index >= items.len() {
+            continue;
+        }
+        let (prefix, tail) = items.split_at_mut(index);
+        let Some(note) = tail
+            .first()
+            .filter(|m| m.get("role").and_then(J::as_str) == Some("user"))
+            .and_then(|m| m.get("content"))
+            .and_then(J::as_str)
+        else {
+            continue;
+        };
+        let mut room = json::stringify(&tail[0]).len() + 1;
+        if attach_notice(&mut prefix[index - 1], note, &mut room) {
+            items.remove(index);
+        }
+    }
+}
+
+fn strip_ansi_csi(input: &str) -> Option<String> {
+    if !input.as_bytes().contains(&0x1b) {
+        return None;
+    }
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+            i += 2;
+            while i < bytes.len() {
+                let c = bytes[i];
+                i += 1;
+                if (0x40..=0x7e).contains(&c) {
+                    break;
+                }
+            }
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn strip_ansi_command_streams(value: &mut J) {
+    match value {
+        J::Object(entries) => {
+            for (k, v) in entries {
+                if matches!(k.as_str(), "stdout" | "stderr") {
+                    if let J::String(s) = v
+                        && let Some(clean) = strip_ansi_csi(s)
+                    {
+                        *s = clean;
+                    }
+                } else {
+                    strip_ansi_command_streams(v);
+                }
+            }
+        }
+        J::Array(items) => {
+            for item in items {
+                strip_ansi_command_streams(item);
+            }
+        }
+        _ => {}
+    }
+}
+
 pub(crate) fn render_in_place(view: &mut J) {
     let copies = contract_copies(view);
     let mut first_read = HashMap::new();
@@ -446,6 +581,10 @@ pub(crate) fn render_in_place(view: &mut J) {
                     } else {
                         full
                     }
+                } else if name == "code_verify" || name == "code_run" {
+                    let mut obj = J::Object(fields);
+                    strip_ansi_command_streams(&mut obj);
+                    json::stringify(&obj)
                 } else {
                     json::stringify(&J::Object(fields))
                 };
@@ -490,6 +629,23 @@ mod tests {
         render_in_place(&mut wire);
         crate::model_names::rename_messages(&mut wire);
         assert_eq!(json::stringify(&wire), json::stringify(&expected));
+    }
+
+    #[test]
+    fn wire_projection_strips_ansi_csi_from_verify_streams() {
+        let original = messages(
+            "code_verify",
+            json::parse(r#"{"id":"read-1","ok":true,"checks":[{"id":"qa","passed":false,"command":{"stdout":"\u001b[31mFAIL\u001b[0m expected 42","stderr":"\u001b[1;33mwarn\u001b[0m"}}]}"#).unwrap(),
+        );
+        let mut wire = original.clone();
+        render_in_place(&mut wire);
+        let rendered = wire.as_array().unwrap()[2]
+            .get("content")
+            .and_then(J::as_str)
+            .unwrap();
+        assert!(rendered.contains("FAIL expected 42"));
+        assert!(rendered.contains("warn"));
+        assert!(!rendered.contains('\x1b'));
     }
 
     fn messages(name: &str, result: J) -> J {
