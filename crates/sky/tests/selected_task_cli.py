@@ -87,7 +87,10 @@ def exercise(binary, root, peer):
             reset(mode)
             result = cli(*run, *flags, expected=code, stdin=stdin)
             check_status(result, status)
-            first = peer.requests[0]
+            wire = peer.requests[0]
+            assert wire[1]["role"] == "user" and "<choirboy-context>" in wire[1]["content"]
+            assert json.dumps(wire).count("<choirboy-context>") == 1
+            first = wire[:1] + wire[2:]
             # Standalone prefill appends a read after the task. The selected
             # text must still follow the contract verbatim, exactly once.
             assert [m["role"] for m in first[:3]] == ["system", "user", "user"]

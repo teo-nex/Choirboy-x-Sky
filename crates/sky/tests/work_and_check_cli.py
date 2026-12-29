@@ -170,13 +170,21 @@ def exercise(binary, root, provider):
         assert result["ok"] and (Path(result["candidate"]) / "new.md").read_text() == "# New\n"
         assert not (project / "new.md").exists() and not provider.script
         print(f"--create occurrences={copies} one verified candidate", flush=True)
-    # The final write and its automatic verification fit on the wire, but
+    # A limit smaller than the memory must stop before contacting the provider.
+    memory_bytes = cli("--version")["choirboy"]["message_bytes"]
+    assert memory_bytes > 16000
+    provider.script = [verify]
+    small = cli(*run, "--task", "Create large.txt with the supplied content.", "--create", "large.txt",
+                "--max-context-bytes", "16000", "--check", "sky-file-check markdown large.txt", expected=1)
+    assert small["error_code"] == "CONTEXT_LIMIT" and not (project / "large.txt").exists()
+    assert provider.script == [verify]
+    # Reserve Choirboy separately. The final write and its automatic verification fit on the wire, but
     # their replay into model history would exceed the 16 kB context budget.
     payload = "Measured content.\n" * 1000
     digest = hashlib.sha256(payload.encode()).hexdigest()
     provider.script = [("create", {"path": "large.txt", "content": payload, "complete": True})]
     result = cli(*run, "--task", "Create large.txt with the supplied content.", "--create", "large.txt",
-                 "--max-context-bytes", "16000", "--check", f"sky-file-check sha256 large.txt {digest}")
+                 "--max-context-bytes", str(memory_bytes + 16000), "--check", f"sky-file-check sha256 large.txt {digest}")
     assert result["ok"] and not provider.script and not (project / "large.txt").exists()
     assert (Path(result["candidate"]) / "large.txt").read_text() == payload
     worker = json.loads((Path(result["artifacts"]) / "stdout.json").read_text())
